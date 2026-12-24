@@ -11,18 +11,30 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerifiedOwner(userId) {
-      return isSignedIn()
-        && request.auth.uid == userId
-        && request.auth.token.email_verified == true;
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId && isValidId(userId);
     }
 
-    function isOwner(userId) {
-      return isSignedIn() && request.auth.uid == userId;
+    function isVerifiedOwner(userId) {
+      return isOwner(userId) && request.auth.token.email_verified == true;
     }
 
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSafeHttpUrl(url) {
+      return url is string && url.size() >= 1 && url.size() <= 2048 && url.matches('^https?://.*');
+    }
+
+    function isSafeQueueUrl(url) {
+      return url is string && url.size() >= 1 && url.size() <= 2048 && url.matches('^(https?://|magnet:\\?).*');
+    }
+
+    function isSafeBookmarkUrl(url, isFolder) {
+      return isFolder
+        ? (url is string && url.size() <= 2048)
+        : isSafeHttpUrl(url);
     }
 
     function incoming() {
@@ -31,6 +43,11 @@ service cloud.firestore {
 
     function existing() {
       return resource.data;
+    }
+
+    // Allows getDoc on non-existent docs inside the owner's private path while still blocking cross-owner reads.
+    function canGetOwnedDoc(userId, docId) {
+      return isOwner(userId) && isValidId(docId) && (resource == null || existing().ownerId == request.auth.uid);
     }
 
     function isValidProfile(data, userId) {
@@ -62,8 +79,8 @@ service cloud.firestore {
         && data.keys().hasOnly(['ownerId', 'title', 'url', 'isFolder', 'createdAt', 'updatedAt'])
         && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
         && data.title is string && data.title.size() <= 200
-        && data.url is string && data.url.size() <= 2048
         && data.isFolder is bool
+        && isSafeBookmarkUrl(data.url, data.isFolder)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -85,7 +102,7 @@ service cloud.firestore {
       return data.keys().hasAll(['ownerId', 'url', 'fileName', 'state', 'mimeType', 'checksum', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['ownerId', 'url', 'fileName', 'state', 'mimeType', 'checksum', 'createdAt', 'updatedAt'])
         && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
-        && data.url is string && data.url.size() >= 1 && data.url.size() <= 2048
+        && isSafeQueueUrl(data.url)
         && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255
         && data.state is string && data.state.size() <= 40
         && data.mimeType is string && data.mimeType.size() <= 120
@@ -98,7 +115,7 @@ service cloud.firestore {
       return data.keys().hasAll(['ownerId', 'url', 'title', 'intervalMinutes', 'enabled', 'lastResourceCount', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['ownerId', 'url', 'title', 'intervalMinutes', 'enabled', 'lastResourceCount', 'createdAt', 'updatedAt'])
         && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
-        && data.url is string && data.url.size() >= 1 && data.url.size() <= 2048
+        && isSafeHttpUrl(data.url)
         && data.title is string && data.title.size() <= 200
         && data.intervalMinutes is int && data.intervalMinutes in [15, 60, 360, 1440]
         && data.enabled is bool
@@ -111,7 +128,7 @@ service cloud.firestore {
       return data.keys().hasAll(['ownerId', 'url', 'title', 'httpStatus', 'resourceCount', 'scannedAtMillis', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['ownerId', 'url', 'title', 'httpStatus', 'resourceCount', 'scannedAtMillis', 'createdAt', 'updatedAt'])
         && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
-        && data.url is string && data.url.size() >= 1 && data.url.size() <= 2048
+        && isSafeHttpUrl(data.url)
         && data.title is string && data.title.size() <= 200
         && data.httpStatus is int && data.httpStatus >= 0 && data.httpStatus <= 599
         && data.resourceCount is int && data.resourceCount >= 0 && data.resourceCount <= 5000
@@ -121,7 +138,7 @@ service cloud.firestore {
     }
 
     match /users/{userId}/profile/{docId} {
-      allow get: if isOwner(userId) && isValidId(docId) && existing().ownerId == request.auth.uid;
+      allow get: if canGetOwnedDoc(userId, docId);
       allow create: if isVerifiedOwner(userId) && isValidId(docId) && isValidProfile(incoming(), userId)
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if isVerifiedOwner(userId) && isValidId(docId) && isValidProfile(incoming(), userId)
@@ -132,7 +149,7 @@ service cloud.firestore {
     }
 
     match /users/{userId}/sync/{docId} {
-      allow get: if isOwner(userId) && isValidId(docId) && existing().ownerId == request.auth.uid;
+      allow get: if canGetOwnedDoc(userId, docId);
       allow create: if isVerifiedOwner(userId) && isValidId(docId) && isValidSyncSummary(incoming(), userId)
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if isVerifiedOwner(userId) && isValidId(docId) && isValidSyncSummary(incoming(), userId)
@@ -143,7 +160,7 @@ service cloud.firestore {
     }
 
     match /users/{userId}/bookmarks/{bookmarkId} {
-      allow get: if isOwner(userId) && isValidId(bookmarkId) && existing().ownerId == request.auth.uid;
+      allow get: if canGetOwnedDoc(userId, bookmarkId);
       allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
       allow create: if isVerifiedOwner(userId) && isValidId(bookmarkId) && isValidBookmark(incoming(), userId)
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
@@ -155,7 +172,7 @@ service cloud.firestore {
     }
 
     match /users/{userId}/siteRules/{ruleId} {
-      allow get: if isOwner(userId) && isValidId(ruleId) && existing().ownerId == request.auth.uid;
+      allow get: if canGetOwnedDoc(userId, ruleId);
       allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
       allow create: if isVerifiedOwner(userId) && isValidId(ruleId) && isValidSiteRule(incoming(), userId)
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
@@ -167,7 +184,7 @@ service cloud.firestore {
     }
 
     match /users/{userId}/queueMeta/{itemId} {
-      allow get: if isOwner(userId) && isValidId(itemId) && existing().ownerId == request.auth.uid;
+      allow get: if canGetOwnedDoc(userId, itemId);
       allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
       allow create: if isVerifiedOwner(userId) && isValidId(itemId) && isValidQueueItem(incoming(), userId)
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
@@ -179,7 +196,7 @@ service cloud.firestore {
     }
 
     match /users/{userId}/pageWatches/{watchId} {
-      allow get: if isOwner(userId) && isValidId(watchId) && existing().ownerId == request.auth.uid;
+      allow get: if canGetOwnedDoc(userId, watchId);
       allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
       allow create: if isVerifiedOwner(userId) && isValidId(watchId) && isValidPageWatch(incoming(), userId)
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
@@ -191,7 +208,7 @@ service cloud.firestore {
     }
 
     match /users/{userId}/xraySnapshots/{snapId} {
-      allow get: if isOwner(userId) && isValidId(snapId) && existing().ownerId == request.auth.uid;
+      allow get: if canGetOwnedDoc(userId, snapId);
       allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
       allow create: if isVerifiedOwner(userId) && isValidId(snapId) && isValidXraySnapshot(incoming(), userId)
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;

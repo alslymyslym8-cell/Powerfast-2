@@ -490,12 +490,12 @@ export function AddSheet() {
                 </button>
                 {advancedOpen && (
                   <div className="p-4 space-y-4 border-t border-outline-variant/60">
-                    <div className={willUseSimulation ? '' : 'opacity-65'}>
+                    <div>
                       <div className="flex justify-between text-xs font-medium text-on-surface-variant mb-1">
-                        <span>{fmt(s.addConnections, willUseSimulation ? connections : 1)}</span>
+                        <span>{fmt(s.addConnections, connections)}</span>
                         {!willUseSimulation && (
-                          <span className="text-[10px] font-semibold text-warning">
-                            {isRtl ? 'التطبيق المرافق فقط' : 'Companion app only'}
+                          <span className="text-[10px] font-semibold text-primary">
+                            {isRtl ? 'TCP متوازي عبر الخادم' : 'Server parallel TCP'}
                           </span>
                         )}
                       </div>
@@ -503,17 +503,16 @@ export function AddSheet() {
                         type="range"
                         min={1}
                         max={16}
-                        value={willUseSimulation ? connections : 1}
-                        disabled={!willUseSimulation}
+                        value={connections}
                         onChange={(e) => setConnections(Number(e.target.value))}
-                        className="w-full accent-primary disabled:cursor-not-allowed"
+                        className="w-full accent-primary cursor-pointer"
                       />
                       <p className="text-[11px] text-on-surface-variant mt-0.5">
                         {willUseSimulation
                           ? s.addConnectionsNote
                           : (isRtl
-                              ? 'تعدد الاتصالات (1–16) متاح فقط في التطبيق المرافق؛ وضع الويب يستخدم تدفق HTTP واحد قابل للاستئناف.'
-                              : 'Multi-part splitting (1–16) requires the native companion app; web mode uses a single resumable HTTP stream.')}
+                              ? 'عند اختيار أكثر من اتصال واحد (2–16)، يُقسّم الخادم الملف عبر اتصالات HTTP Range متوازية ثم يجمعه مباشرة على القرص.'
+                              : 'Choosing 2–16 parts splits the file across parallel HTTP Range TCP connections on the server and streams the assembled output.')}
                       </p>
                     </div>
 

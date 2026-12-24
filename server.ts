@@ -5,6 +5,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
 import {
@@ -17,6 +18,21 @@ import {
   getClientIp,
 } from './server/security';
 import { ShareBridge } from './server/shareBridge';
+import {
+  type MuxInputFile,
+  createMuxWorkspace,
+  detectFfmpeg,
+  probeMediaFile,
+  removeMuxWorkspace,
+  remuxAndMuxMedia,
+  sanitizeMediaExt,
+} from './server/mediaMux';
+import { cleanupParallelWorkspace, runParallelRangeDownload } from './server/parallelDownload';
+import { TorrentEngineManager } from './server/torrentEngine';
+import { runLiveSearch } from './server/liveSearch';
+import { extractPageReaderContent } from './server/pageReader';
+import crypto from 'node:crypto';
+import fsp from 'node:fs/promises';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -282,7 +298,7 @@ function singleFetch(
           Host: parsed.host,
           'User-Agent': 'PowerFastInspector/1.0 (+public-link-inspector)',
           Accept: 'text/html,application/xhtml+xml,application/pdf,application/vnd.apple.mpegurl,application/dash+xml,*/*;q=0.8',
-          'Accept-Encoding': 'identity',
+          'Accept-Encoding': 'gzip, deflate, br',
           Connection: 'close',
         },
       },
@@ -299,6 +315,7 @@ function singleFetch(
           method === 'GET' &&
           !isRedirect &&
           (contentType.includes('text/html') ||
+            contentType.includes('text/plain') ||
             contentType.includes('application/xhtml+xml') ||
             contentType.includes('application/vnd.apple.mpegurl') ||
             contentType.includes('application/x-mpegurl') ||
@@ -315,6 +332,23 @@ function singleFetch(
             elapsedMillis: Date.now() - startTime,
           });
           return;
+        }
+
+        const encoding = headerValue(headers, 'content-encoding').toLowerCase().trim();
+        let stream: NodeJS.ReadableStream = res;
+        let decompressor: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null = null;
+        if (encoding === 'gzip' || encoding === 'x-gzip') {
+          decompressor = zlib.createGunzip();
+          res.pipe(decompressor);
+          stream = decompressor;
+        } else if (encoding === 'deflate') {
+          decompressor = zlib.createInflate();
+          res.pipe(decompressor);
+          stream = decompressor;
+        } else if (encoding === 'br') {
+          decompressor = zlib.createBrotliDecompress();
+          res.pipe(decompressor);
+          stream = decompressor;
         }
 
         const chunks: Buffer[] = [];
@@ -334,10 +368,11 @@ function singleFetch(
           });
         };
 
-        res.on('data', (chunk: Buffer) => {
+        stream.on('data', (chunk: Buffer) => {
           if (finished) return;
           const remaining = MAX_HTML_BYTES - received;
           if (remaining <= 0) {
+            decompressor?.destroy();
             res.destroy();
             finish();
             return;
@@ -345,6 +380,7 @@ function singleFetch(
           if (chunk.length > remaining) {
             chunks.push(chunk.subarray(0, remaining));
             received += remaining;
+            decompressor?.destroy();
             res.destroy();
             finish();
             return;
@@ -352,9 +388,16 @@ function singleFetch(
           chunks.push(chunk);
           received += chunk.length;
         });
-        res.on('end', finish);
-        res.on('close', finish);
-        res.on('error', () => finish());
+        stream.on('end', finish);
+        stream.on('close', finish);
+        stream.on('error', () => {
+          res.destroy();
+          finish();
+        });
+        res.on('error', () => {
+          decompressor?.destroy();
+          finish();
+        });
       },
     );
 
@@ -366,6 +409,91 @@ function singleFetch(
     });
     req.end();
   });
+}
+
+interface FollowedFetchResult {
+  requestedUrl: string;
+  finalUrl: string;
+  finalParsed: URL;
+  lastResult: Awaited<ReturnType<typeof singleFetch>>;
+  network: InspectedNetworkEntry[];
+}
+
+const rawPageCache = new BoundedTtlCache<FollowedFetchResult>(90_000, 80);
+const inFlightPageFetches = new Map<string, Promise<FollowedFetchResult>>();
+
+async function fetchFollowedPageWithDedup(
+  rawUrl: string,
+  bypassCache = false,
+): Promise<FollowedFetchResult> {
+  const requestedParsed = parsePublicHttpUrl(rawUrl.trim());
+  const requestedUrl = requestedParsed.toString();
+
+  if (!bypassCache) {
+    const cached = rawPageCache.get(requestedUrl);
+    if (cached) return cached;
+    const inflight = inFlightPageFetches.get(requestedUrl);
+    if (inflight) return inflight;
+  }
+
+  const job = (async (): Promise<FollowedFetchResult> => {
+    let currentParsed = requestedParsed;
+    const network: InspectedNetworkEntry[] = [];
+    let lastResult: Awaited<ReturnType<typeof singleFetch>> | null = null;
+
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const safeTarget = await resolveSafeTarget(currentParsed);
+      const res = await singleFetch(currentParsed, safeTarget, 'GET');
+      lastResult = res;
+
+      const classification = classifyByMimeOrExt(currentParsed.toString(), res.contentType);
+      network.push({
+        id: `net-${hop + 1}`,
+        url: currentParsed.toString(),
+        method: 'GET',
+        status: res.status,
+        contentType: res.contentType,
+        contentLength: res.contentLength,
+        kind: res.status >= 300 && res.status < 400 ? 'NONE' : classification.kind,
+        blocked: false,
+        elapsedMillis: res.elapsedMillis,
+        timeMillis: Date.now(),
+      });
+
+      const location = headerValue(res.headers, 'location');
+      if (res.status >= 300 && res.status < 400 && location) {
+        if (hop === MAX_REDIRECTS) throw new Error('Too many redirects.');
+        currentParsed = parsePublicHttpUrl(new URL(location, currentParsed).toString());
+        continue;
+      }
+      break;
+    }
+
+    if (!lastResult) throw new Error('No response received.');
+    const out: FollowedFetchResult = {
+      requestedUrl,
+      finalUrl: currentParsed.toString(),
+      finalParsed: currentParsed,
+      lastResult,
+      network,
+    };
+    rawPageCache.set(requestedUrl, out);
+    if (out.finalUrl !== requestedUrl) {
+      rawPageCache.set(out.finalUrl, out);
+    }
+    return out;
+  })();
+
+  if (!bypassCache) {
+    inFlightPageFetches.set(requestedUrl, job);
+  }
+  try {
+    return await job;
+  } finally {
+    if (inFlightPageFetches.get(requestedUrl) === job) {
+      inFlightPageFetches.delete(requestedUrl);
+    }
+  }
 }
 
 function openStreamRequest(
@@ -738,45 +866,15 @@ async function inspectUrl(
   rawUrl: string,
   adblockEnabled: boolean,
   extraBlockedHosts: string[],
+  bypassCache = false,
 ): Promise<InspectResponse> {
-  const requestedParsed = parsePublicHttpUrl(rawUrl.trim());
-  const requestedUrl = requestedParsed.toString();
+  const followed = await fetchFollowedPageWithDedup(rawUrl, bypassCache);
+  const requestedUrl = followed.requestedUrl;
+  const currentParsed = followed.finalParsed;
+  const lastResult = followed.lastResult;
+  const network: InspectedNetworkEntry[] = followed.network.map((item) => ({ ...item }));
 
-  let currentParsed = requestedParsed;
-  const network: InspectedNetworkEntry[] = [];
-  let lastResult: Awaited<ReturnType<typeof singleFetch>> | null = null;
-
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const safeTarget = await resolveSafeTarget(currentParsed);
-    const res = await singleFetch(currentParsed, safeTarget, 'GET');
-    lastResult = res;
-
-    const classification = classifyByMimeOrExt(currentParsed.toString(), res.contentType);
-    network.push({
-      id: `net-${hop + 1}`,
-      url: currentParsed.toString(),
-      method: 'GET',
-      status: res.status,
-      contentType: res.contentType,
-      contentLength: res.contentLength,
-      kind: res.status >= 300 && res.status < 400 ? 'NONE' : classification.kind,
-      blocked: false,
-      elapsedMillis: res.elapsedMillis,
-      timeMillis: Date.now(),
-    });
-
-    const location = headerValue(res.headers, 'location');
-    if (res.status >= 300 && res.status < 400 && location) {
-      if (hop === MAX_REDIRECTS) throw new Error('Too many redirects.');
-      currentParsed = parsePublicHttpUrl(new URL(location, currentParsed).toString());
-      continue;
-    }
-    break;
-  }
-
-  if (!lastResult) throw new Error('No response received.');
-
-  const finalUrl = currentParsed.toString();
+  const finalUrl = followed.finalUrl;
   const canEmbed = checkCanEmbed(lastResult.headers);
   const acceptRanges = headerValue(lastResult.headers, 'accept-ranges').toLowerCase();
   const resumable = acceptRanges.includes('bytes');
@@ -2233,6 +2331,8 @@ async function startServer() {
   const downloadLimiter = new SlidingWindowLimiter({ windowMs: 60_000, maxRequests: 40, label: 'download' });
   const bridgeLimiter = new SlidingWindowLimiter({ windowMs: 60_000, maxRequests: 60, label: 'bridge' });
   const vaultLimiter = new SlidingWindowLimiter({ windowMs: 60_000, maxRequests: 40, label: 'vault' });
+  const muxLimiter = new SlidingWindowLimiter({ windowMs: 60_000, maxRequests: 20, label: 'media-mux' });
+  const torrentLimiter = new SlidingWindowLimiter({ windowMs: 60_000, maxRequests: 60, label: 'torrent' });
 
   const envDailyBudgetBytes = Number(process.env.DAILY_IP_BUDGET_BYTES || '');
   const dailyBudgetBytes =
@@ -2243,12 +2343,33 @@ async function startServer() {
   const concurrencyGuard = new ConcurrencyGuard(16, 4, 3);
 
   const inspectCache = new BoundedTtlCache<Record<string, unknown>>(3 * 60_000, 120);
+  const searchCache = new BoundedTtlCache<Record<string, unknown>>(3 * 60_000, 120);
+  const readerCache = new BoundedTtlCache<Record<string, unknown>>(3 * 60_000, 100);
   const xrayCache = new BoundedTtlCache<Record<string, unknown>>(3 * 60_000, 80);
   const probeCache = new BoundedTtlCache<Record<string, unknown>>(2 * 60_000, 250);
   const streamCache = new BoundedTtlCache<Record<string, unknown>>(2 * 60_000, 120);
 
   const authVault = new SessionAuthVault();
   const shareBridge = new ShareBridge(process.env.POWERFAST_BRIDGE_TOKEN);
+  const torrentEngine = new TorrentEngineManager(isBlockedIp, MAX_DOWNLOAD_BYTES);
+
+  // Isolated temporary workspaces for multi-track FFmpeg muxing (auto-cleaned after 10 min)
+  interface MuxSession {
+    id: string;
+    workDir: string;
+    inputs: MuxInputFile[];
+    createdAt: number;
+  }
+  const muxSessions = new Map<string, MuxSession>();
+  const cleanupStaleMuxSessions = () => {
+    const cutoff = Date.now() - 10 * 60_000;
+    for (const [id, sess] of muxSessions) {
+      if (sess.createdAt < cutoff) {
+        muxSessions.delete(id);
+        void removeMuxWorkspace(sess.workDir);
+      }
+    }
+  };
 
   app.get('/robots.txt', (_req, res) => {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -2256,9 +2377,10 @@ async function startServer() {
     res.send('User-agent: *\nDisallow: /api/\nAllow: /\n');
   });
 
-  app.get('/api/status', (req, res) => {
+  app.get('/api/status', async (req, res) => {
     const ip = getClientIp(req);
     const budget = bandwidthBudget.canConsume(ip);
+    const ffmpegCaps = await detectFfmpeg();
     res.json({
       ok: true,
       maxDownloadBytes: MAX_DOWNLOAD_BYTES,
@@ -2272,6 +2394,8 @@ async function startServer() {
         probeBatch: 10,
         download: 40,
         bridge: 60,
+        mux: 20,
+        torrent: 60,
       },
       caches: {
         inspect: inspectCache.size(),
@@ -2280,8 +2404,315 @@ async function startServer() {
         stream: streamCache.size(),
       },
       jsRenderAvailable: Boolean(JS_RENDER_ENDPOINT),
+      ffmpegAvailable: ffmpegCaps.ffmpeg,
+      ffprobeAvailable: ffmpegCaps.ffprobe,
+      ffmpegVersion: ffmpegCaps.version,
+      parallelRangeAvailable: true,
+      torrentEngineAvailable: true,
+      activeTorrents: torrentEngine.list().length,
       bridgePendingCount: shareBridge.pendingCount(),
     });
+  });
+
+  // --- Real 1–16 Parallel HTTP/HTTPS Range TCP Downloader ---
+  app.get('/api/download/segmented', createRateLimitMiddleware(downloadLimiter, 'download'), async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const requestedParts = Math.max(1, Math.min(16, Math.floor(Number(req.query.parts) || 4)));
+    const fileNameParam = typeof req.query.fileName === 'string' ? req.query.fileName.trim() : '';
+    const vaultTokenHeader = typeof req.headers['x-vault-token'] === 'string' ? req.headers['x-vault-token'].trim() : '';
+    const vaultToken = vaultTokenHeader || (typeof req.query.vaultToken === 'string' ? req.query.vaultToken.trim() : '');
+    const ip = getClientIp(req);
+
+    const budget = bandwidthBudget.canConsume(ip);
+    if (!budget.allowed) {
+      res.status(429).json({ error: 'Daily per-client bandwidth budget exceeded. Resets in 24h.' });
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = parsePublicHttpUrl(rawUrl);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid URL.' });
+      return;
+    }
+
+    const slot = concurrencyGuard.tryAcquire(ip, parsed.hostname);
+    if (!slot.ok) {
+      res.status(429).json({ error: slot.reason });
+      return;
+    }
+
+    const controller = new AbortController();
+    req.once('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    const vaultHeaders = authVault.resolveHeaders(vaultToken || undefined, parsed.hostname);
+    let workDirToClean: string | null = null;
+    try {
+      const result = await runParallelRangeDownload({
+        url: rawUrl,
+        parts: requestedParts,
+        maxBytes: MAX_DOWNLOAD_BYTES,
+        headers: vaultHeaders,
+        parsePublicHttpUrl,
+        resolveSafeTarget,
+        signal: controller.signal,
+      });
+      workDirToClean = result.workDir;
+      bandwidthBudget.record(ip, result.totalBytes);
+
+      const safeName = (fileNameParam || result.fileName || path.basename(parsed.pathname) || 'download')
+        .replace(/[\r\n"\\/]+/g, '_')
+        .slice(0, 180);
+
+      res.setHeader('Content-Type', result.contentType || 'application/octet-stream');
+      res.setHeader('Content-Length', String(result.totalBytes));
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+      res.setHeader('X-PowerFast-Parts-Requested', String(result.partsRequested));
+      res.setHeader('X-PowerFast-Parts-Used', String(result.partsUsed));
+      res.setHeader('X-PowerFast-Parallel', String(result.parallelUsed));
+      res.setHeader('X-PowerFast-Speed-Bps', String(result.averageSpeedBps));
+      res.setHeader('X-PowerFast-Duration-Ms', String(result.durationMs));
+      res.setHeader('X-PowerFast-Accept-Ranges', String(result.acceptRanges));
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'X-PowerFast-Parts-Requested, X-PowerFast-Parts-Used, X-PowerFast-Parallel, X-PowerFast-Speed-Bps, X-PowerFast-Duration-Ms, X-PowerFast-Accept-Ranges',
+      );
+
+      const stream = fs.createReadStream(result.tempFilePath);
+      stream.pipe(res);
+      await new Promise<void>((resolve, reject) => {
+        stream.once('end', () => resolve());
+        stream.once('error', reject);
+        res.once('close', () => resolve());
+      });
+    } catch (err) {
+      if (!res.headersSent) {
+        const msg = err instanceof Error ? err.message : 'Parallel download failed.';
+        const status = /private|reserved|invalid|only http/i.test(msg) ? 400 : 502;
+        res.status(status).json({ error: msg });
+      }
+    } finally {
+      slot.release();
+      if (workDirToClean) void cleanupParallelWorkspace(workDirToClean);
+    }
+  });
+
+  // --- Real FFmpeg Remux & Multi-Track Muxing Engine ---
+  app.post('/api/media/session', createRateLimitMiddleware(muxLimiter, 'media-mux'), async (_req, res) => {
+    cleanupStaleMuxSessions();
+    if (muxSessions.size >= 8) {
+      res.status(429).json({ error: 'Too many active mux sessions. Retry shortly.' });
+      return;
+    }
+    const caps = await detectFfmpeg();
+    if (!caps.ffmpeg) {
+      res.status(503).json({ error: 'FFmpeg is not installed on this server.' });
+      return;
+    }
+    const id = crypto.randomUUID();
+    const workDir = await createMuxWorkspace();
+    muxSessions.set(id, { id, workDir, inputs: [], createdAt: Date.now() });
+    res.json({ id, ffmpegVersion: caps.version });
+  });
+
+  app.post(
+    '/api/media/session/:id/track',
+    createRateLimitMiddleware(muxLimiter, 'media-mux'),
+    express.raw({ type: '*/*', limit: '100mb' }),
+    async (req, res) => {
+      const id = String(req.params.id || '');
+      const sess = muxSessions.get(id);
+      if (!sess) {
+        res.status(404).json({ error: 'Mux session not found or expired.' });
+        return;
+      }
+      const roleRaw = typeof req.query.role === 'string' ? req.query.role : 'video';
+      const role: MuxInputFile['role'] =
+        roleRaw === 'audio' ? 'audio' : roleRaw === 'subtitle' ? 'subtitle' : 'video';
+      const origName = typeof req.query.name === 'string' ? req.query.name : `${role}.bin`;
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (buf.length === 0) {
+        res.status(400).json({ error: 'Empty track payload.' });
+        return;
+      }
+      if (buf.length > MAX_DOWNLOAD_BYTES) {
+        res.status(413).json({ error: 'Track exceeds server size cap.' });
+        return;
+      }
+      const ext = sanitizeMediaExt(origName, role === 'subtitle' ? '.vtt' : role === 'audio' ? '.m4a' : '.ts');
+      const filePath = path.join(sess.workDir, `${role}_${sess.inputs.length}${ext}`);
+      await fsp.writeFile(filePath, buf, { mode: 0o600 });
+      // Replace existing role if uploaded twice
+      sess.inputs = sess.inputs.filter((i) => i.role !== role);
+      sess.inputs.push({ role, filePath, originalName: origName });
+      const probe = role !== 'subtitle' ? await probeMediaFile(filePath) : null;
+      res.json({ ok: true, role, bytes: buf.length, tracks: sess.inputs.map((i) => i.role), probe });
+    },
+  );
+
+  app.post('/api/media/session/:id/remux', createRateLimitMiddleware(muxLimiter, 'media-mux'), async (req, res) => {
+    const id = String(req.params.id || '');
+    const sess = muxSessions.get(id);
+    if (!sess) {
+      res.status(404).json({ error: 'Mux session not found or expired.' });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const format: 'mp4' | 'mkv' = body.outputFormat === 'mkv' ? 'mkv' : 'mp4';
+    const baseName = typeof body.outputBaseName === 'string' ? body.outputBaseName : 'powerfast_muxed';
+
+    muxSessions.delete(id);
+    try {
+      const result = await remuxAndMuxMedia({
+        workDir: sess.workDir,
+        inputs: sess.inputs,
+        outputFormat: format,
+        outputBaseName: baseName,
+      });
+      res.setHeader('Content-Type', format === 'mkv' ? 'video/x-matroska' : 'video/mp4');
+      res.setHeader('Content-Length', String(result.sizeBytes));
+      res.setHeader('Content-Disposition', `attachment; filename="${result.outputFileName}"`);
+      res.setHeader('X-PowerFast-Mux-Summary', result.commandSummary);
+      res.setHeader('X-PowerFast-Used-Copy', String(result.usedCopy));
+      res.setHeader('Access-Control-Expose-Headers', 'X-PowerFast-Mux-Summary, X-PowerFast-Used-Copy');
+
+      const stream = fs.createReadStream(result.outputPath);
+      stream.pipe(res);
+      await new Promise<void>((resolve, reject) => {
+        stream.once('end', () => resolve());
+        stream.once('error', reject);
+        res.once('close', () => resolve());
+      });
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'FFmpeg remux failed.' });
+      }
+    } finally {
+      void removeMuxWorkspace(sess.workDir);
+    }
+  });
+
+  app.post(
+    '/api/media/probe',
+    createRateLimitMiddleware(muxLimiter, 'media-mux'),
+    express.raw({ type: '*/*', limit: '50mb' }),
+    async (req, res) => {
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (buf.length === 0) {
+        res.status(400).json({ error: 'Empty media payload.' });
+        return;
+      }
+      const workDir = await createMuxWorkspace();
+      try {
+        const ext = sanitizeMediaExt(typeof req.query.name === 'string' ? req.query.name : 'file.bin', '.bin');
+        const fp = path.join(workDir, `probe${ext}`);
+        await fsp.writeFile(fp, buf, { mode: 0o600 });
+        const summary = await probeMediaFile(fp);
+        if (!summary) {
+          res.status(422).json({ error: 'Could not inspect media file with ffprobe.' });
+          return;
+        }
+        res.json({ ok: true, probe: summary });
+      } finally {
+        void removeMuxWorkspace(workDir);
+      }
+    },
+  );
+
+  // --- Real Node.js BitTorrent P2P Client Engine ---
+  app.get('/api/torrent/list', createRateLimitMiddleware(torrentLimiter, 'torrent'), (_req, res) => {
+    res.json({ sessions: torrentEngine.list() });
+  });
+
+  app.post('/api/torrent/start', createRateLimitMiddleware(torrentLimiter, 'torrent'), async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const magnetUri = typeof body.magnetUri === 'string' ? body.magnetUri.trim() : '';
+    if (!magnetUri.startsWith('magnet:?')) {
+      res.status(400).json({ error: 'Provide a valid magnet:? URI.' });
+      return;
+    }
+    try {
+      const snapshot = await torrentEngine.startFromMagnet(magnetUri);
+      res.status(201).json({ session: snapshot });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start magnet torrent.' });
+    }
+  });
+
+  app.post(
+    '/api/torrent/start-file',
+    createRateLimitMiddleware(torrentLimiter, 'torrent'),
+    express.raw({ type: '*/*', limit: '5mb' }),
+    async (req, res) => {
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (buf.length === 0) {
+        res.status(400).json({ error: 'Empty .torrent file.' });
+        return;
+      }
+      try {
+        const snapshot = await torrentEngine.startFromTorrentBuffer(buf);
+        res.status(201).json({ session: snapshot });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid .torrent file.' });
+      }
+    },
+  );
+
+  app.get('/api/torrent/:id/status', createRateLimitMiddleware(torrentLimiter, 'torrent'), (req, res) => {
+    const snap = torrentEngine.get(String(req.params.id || ''));
+    if (!snap) {
+      res.status(404).json({ error: 'Torrent session not found.' });
+      return;
+    }
+    res.json({ session: snap });
+  });
+
+  app.post('/api/torrent/:id/pause', createRateLimitMiddleware(torrentLimiter, 'torrent'), (req, res) => {
+    const snap = torrentEngine.pause(String(req.params.id || ''));
+    if (!snap) {
+      res.status(404).json({ error: 'Torrent session not found.' });
+      return;
+    }
+    res.json({ session: snap });
+  });
+
+  app.post('/api/torrent/:id/resume', createRateLimitMiddleware(torrentLimiter, 'torrent'), (req, res) => {
+    const snap = torrentEngine.resume(String(req.params.id || ''));
+    if (!snap) {
+      res.status(404).json({ error: 'Torrent session not found.' });
+      return;
+    }
+    res.json({ session: snap });
+  });
+
+  app.delete('/api/torrent/:id', createRateLimitMiddleware(torrentLimiter, 'torrent'), async (req, res) => {
+    const ok = await torrentEngine.remove(String(req.params.id || ''));
+    if (!ok) {
+      res.status(404).json({ error: 'Torrent session not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/torrent/:id/file', createRateLimitMiddleware(torrentLimiter, 'torrent'), async (req, res) => {
+    const out = torrentEngine.getOutputFile(String(req.params.id || ''));
+    if (!out) {
+      res.status(404).json({ error: 'Completed torrent output file is not ready yet.' });
+      return;
+    }
+    try {
+      const stat = await fsp.stat(out.filePath);
+      const safeName = out.fileName.replace(/[\r\n"\\/]+/g, '_').slice(0, 180);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+      fs.createReadStream(out.filePath).pipe(res);
+    } catch {
+      res.status(404).json({ error: 'Output file missing.' });
+    }
   });
 
   // Ephemeral in-memory per-domain Session Auth Vault (never persisted to disk or localStorage)
@@ -2412,6 +2843,80 @@ async function startServer() {
     res.json({ items, pendingCount: shareBridge.pendingCount() });
   });
 
+  app.get('/api/search', createRateLimitMiddleware(inspectLimiter, 'search'), async (req, res) => {
+    const rawQ = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const lang = typeof req.query.lang === 'string' ? req.query.lang.trim().toLowerCase() : 'en';
+    const engine = typeof req.query.engine === 'string' ? req.query.engine.trim().toUpperCase() : 'DUCKDUCKGO';
+
+    if (!rawQ) {
+      res.status(400).json({ error: 'Query parameter "q" is required.' });
+      return;
+    }
+    if (rawQ.length > 200) {
+      res.status(400).json({ error: 'Search query must be 200 characters or fewer.' });
+      return;
+    }
+
+    const cacheKey = `${lang}|${engine}|${rawQ.toLowerCase()}`;
+    const cached = searchCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      res.json(cached);
+      return;
+    }
+
+    try {
+      const payload = await runLiveSearch(rawQ, { lang, engine });
+      searchCache.set(cacheKey, payload as unknown as Record<string, unknown>);
+      res.setHeader('X-Cache', 'MISS');
+      res.json(payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Search failed.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.get('/api/page-reader', createRateLimitMiddleware(inspectLimiter, 'page-reader'), async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Query parameter "url" is required.' });
+      return;
+    }
+
+    const cacheKey = rawUrl;
+    const cached = readerCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      res.json(cached);
+      return;
+    }
+
+    try {
+      const followed = await fetchFollowedPageWithDedup(rawUrl);
+      const { lastResult, finalUrl } = followed;
+
+      if (!lastResult.contentType.includes('html') && !lastResult.contentType.includes('text/plain')) {
+        res.status(415).json({
+          error: `This link returns ${lastResult.contentType || 'a binary file'}, not a readable web page.`,
+          finalUrl,
+          contentType: lastResult.contentType,
+        });
+        return;
+      }
+
+      const payload = extractPageReaderContent(lastResult.bodyText, finalUrl);
+      readerCache.set(cacheKey, payload as unknown as Record<string, unknown>);
+      if (finalUrl !== cacheKey) {
+        readerCache.set(finalUrl, payload as unknown as Record<string, unknown>);
+      }
+      res.setHeader('X-Cache', 'MISS');
+      res.json(payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load page preview.';
+      res.status(isBadInputError(msg) ? 400 : 502).json({ error: msg });
+    }
+  });
+
   app.post('/api/inspect', createRateLimitMiddleware(inspectLimiter, 'inspect'), async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const rawUrl = body.url;
@@ -2446,7 +2951,7 @@ async function startServer() {
     }
 
     try {
-      const result = await inspectUrl(rawUrl, adblockEnabled, extraBlocked);
+      const result = await inspectUrl(rawUrl, adblockEnabled, extraBlocked, noCache);
       inspectCache.set(cacheKey, result as unknown as Record<string, unknown>);
       res.setHeader('X-Cache', 'MISS');
       res.json({

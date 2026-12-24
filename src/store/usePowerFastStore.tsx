@@ -897,7 +897,12 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      const res = await fetch(`/api/download?${qs.toString()}`, {
+      const useParallel = !canTryResume && (item.connections ?? 1) > 1 && !directWritable;
+      const endpoint = useParallel
+        ? `/api/download/segmented?${new URLSearchParams({ url: item.url, fileName: item.fileName, parts: String(Math.min(16, Math.max(2, item.connections))) }).toString()}`
+        : `/api/download?${qs.toString()}`;
+
+      const res = await fetch(endpoint, {
         signal: ctrl.signal,
         headers: fetchHeaders,
       });

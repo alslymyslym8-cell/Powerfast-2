@@ -36,6 +36,7 @@ import { SettingsSection, usePowerFast } from '../store/usePowerFastStore';
 import { PWAInstallButton } from './PWAInstallButton';
 import { CompanionBridgePanel } from './CompanionBridgePanel';
 import { CloudSyncPanel } from './CloudSyncPanel';
+import { ServerEnginesPanel } from './ServerEnginesPanel';
 import { BUILTIN_TRACKER_HOST_COUNT } from '../logic/trackerHosts';
 import { ruleLabelOf, SpeedGraph, StepperRow, SwitchRow, ValueRow } from './Common';
 import { fmt } from '../i18n/strings';
@@ -746,26 +747,11 @@ export function SettingsView() {
             </>
           )}
 
-          {/* COMPANION APP & SHARE BRIDGE */}
+          {/* COMPANION APP, SHARE BRIDGE & REAL SERVER ENGINES */}
           {settingsSection === 'companion' && (
             <>
+              <ServerEnginesPanel />
               <CompanionBridgePanel />
-              <section className="rounded-2xl border border-outline-variant/60 bg-surface-card p-4 space-y-2.5 text-xs">
-                <h2 className="font-semibold text-primary">
-                  {isRtl ? 'ميزات تتطلب التطبيق المرافق الأصلي (Android / Desktop)' : 'Features Requiring the Native Companion App'}
-                </h2>
-                <p className="text-on-surface-variant leading-relaxed">
-                  {isRtl
-                    ? 'لأسباب أمنية في المتصفحات، لا تعمل هذه القدرات مباشرة داخل تطبيق الويب وتُنفّذ فقط في التطبيق المرافق الأصلي:'
-                    : 'Due to browser sandbox limits, these capabilities are executed by the native companion app rather than the web proxy:'}
-                </p>
-                <ul className="list-disc space-y-1 ps-5 text-on-surface-variant">
-                  <li>{isRtl ? 'اتصالات التورنت P2P المباشرة (DHT / uTP / PEX / Seeds).' : 'Direct P2P torrent swarming (DHT / uTP / PEX / seeding).'}</li>
-                  <li>{isRtl ? 'تقسيم الملف الواحد على 1–16 اتصال TCP متوازي وملفات أكبر من حد البروكسي.' : 'Multi-connection TCP splitting (1–16 parts) and files beyond the web proxy cap.'}</li>
-                  <li>{isRtl ? 'دمج المسارات الصوتية/الترجمات وتحويل TS→MP4 عبر FFmpeg.' : 'Remuxing HLS .ts to MP4 and muxing separate audio/subtitle tracks via FFmpeg.'}</li>
-                  <li>{isRtl ? 'قواعد الواي-فاي/الشبكة غير المحدودة، ساعات الهدوء، وبروكسي SOCKS5.' : 'Wi-Fi/unmetered network rules, quiet hours, and SOCKS5 proxy routing.'}</li>
-                </ul>
-              </section>
             </>
           )}
 
@@ -775,14 +761,14 @@ export function SettingsView() {
               <section className="rounded-2xl border border-outline-variant/60 bg-surface-card px-4 py-3 divide-y divide-outline-variant/40">
                 <div className="flex items-center justify-between gap-2 pb-2">
                   <h2 className="text-xs font-semibold text-primary">{s.torrentSettingsTitle}</h2>
-                  <span className="rounded-full bg-warning-container px-2 py-0.5 text-[10px] font-semibold text-on-warning-container">
-                    {isRtl ? 'معاينة محاكاة / P2P غير مدعوم بالويب' : 'Metadata Real · P2P Native Only'}
+                  <span className="rounded-full bg-primary-container px-2 py-0.5 text-[10px] font-semibold text-on-primary-container">
+                    {isRtl ? 'bencode + P2P مباشر عبر الخادم' : 'Real Bencode + Server P2P Engine'}
                   </span>
                 </div>
                 <p className="py-2 text-[11px] text-on-surface-variant">
                   {isRtl
-                    ? 'قراءة ملفات .torrent وتحليل bencode حقيقية؛ أما اتصالات DHT/uTP/P2P فتتطلب التطبيق الأصلي.'
-                    : 'Reading .torrent files (bencode parser) is real; live DHT/uTP/P2P peer swarms require the native app.'}
+                    ? 'متاح الآن محرك BitTorrent حقيقي على الخادم (إعلان HTTP/HTTPS/UDP واتصالات TCP بالأقران وتحقق SHA-1 من القطع) من تبويب التطبيق المرافق.'
+                    : 'A live server-side BitTorrent engine (HTTP/HTTPS/UDP tracker announce, TCP peer wire handshakes, and SHA-1 piece verification) is now built into the Companion App tab.'}
                 </p>
                 <SwitchRow title={s.torrentEnabled} checked={torrentSettings.enabled} onChange={(v) => updateTorrentSettings({ enabled: v })} />
                 <SwitchRow title={s.torrentSequential} checked={torrentSettings.sequentialByDefault} onChange={(v) => updateTorrentSettings({ sequentialByDefault: v })} />
