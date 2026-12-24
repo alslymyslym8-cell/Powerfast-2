@@ -31,6 +31,9 @@ import { cleanupParallelWorkspace, runParallelRangeDownload } from './server/par
 import { TorrentEngineManager } from './server/torrentEngine';
 import { runLiveSearch } from './server/liveSearch';
 import { extractPageReaderContent } from './server/pageReader';
+import { identifyResourceMultiEvidence } from './src/logic/formatRegistry';
+import { analyzeDocumentFromHtml } from './src/logic/documentIntelligence';
+import { type RawDiscoveredCandidate, buildUniversalResourceGraph } from './src/logic/resourceGraph';
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 
@@ -2913,6 +2916,293 @@ async function startServer() {
       res.json(payload);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to load page preview.';
+      res.status(isBadInputError(msg) ? 400 : 502).json({ error: msg });
+    }
+  });
+
+  const MAX_MAGIC_PROBE_BYTES = 8192;
+  async function readMagicHeaderBytes(rawUrl: string): Promise<{
+    finalUrl: string;
+    status: number;
+    contentType: string;
+    contentLength: number | null;
+    bytes: Uint8Array;
+  }> {
+    let currentParsed = parsePublicHttpUrl(rawUrl.trim());
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const safeTarget = await resolveSafeTarget(currentParsed);
+      const isHttps = currentParsed.protocol === 'https:';
+      const port = currentParsed.port ? Number(currentParsed.port) : isHttps ? 443 : 80;
+      const reqPath = `${currentParsed.pathname}${currentParsed.search}`;
+
+      const result = await new Promise<{
+        status: number;
+        headers: IncomingHttpHeaders;
+        bytes: Uint8Array;
+      }>((resolve, reject) => {
+        const client = isHttps ? https : http;
+        const req = client.request(
+          {
+            host: safeTarget.address,
+            family: safeTarget.family,
+            port,
+            path: reqPath,
+            method: 'GET',
+            timeout: 5000,
+            servername: isHttps && net.isIP(currentParsed.hostname) === 0 ? currentParsed.hostname : undefined,
+            headers: {
+              Host: currentParsed.host,
+              'User-Agent': 'PowerFastProbe/1.0 (+bounded-magic-probe)',
+              Range: `bytes=0-${MAX_MAGIC_PROBE_BYTES - 1}`,
+              Accept: '*/*',
+              'Accept-Encoding': 'identity',
+              Connection: 'close',
+            },
+          },
+          (resp) => {
+            const status = resp.statusCode ?? 0;
+            const headers = resp.headers;
+            if (status >= 300 && status < 400 && headers.location) {
+              resp.destroy();
+              resolve({ status, headers, bytes: new Uint8Array(0) });
+              return;
+            }
+            const chunks: Buffer[] = [];
+            let received = 0;
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              const merged = Buffer.concat(chunks);
+              resolve({
+                status,
+                headers,
+                bytes: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength),
+              });
+            };
+            resp.on('data', (chunk: Buffer) => {
+              if (done) return;
+              const rem = MAX_MAGIC_PROBE_BYTES - received;
+              if (rem <= 0) {
+                resp.destroy();
+                finish();
+                return;
+              }
+              if (chunk.length > rem) {
+                chunks.push(chunk.subarray(0, rem));
+                received += rem;
+                resp.destroy();
+                finish();
+                return;
+              }
+              chunks.push(chunk);
+              received += chunk.length;
+            });
+            resp.on('end', finish);
+            resp.on('close', finish);
+            resp.on('error', finish);
+          },
+        );
+        req.on('timeout', () => req.destroy(new Error('Magic probe timed out after 5 seconds.')));
+        req.on('error', reject);
+        req.end();
+      });
+
+      const location = headerValue(result.headers, 'location');
+      if (result.status >= 300 && result.status < 400 && location) {
+        if (hop === MAX_REDIRECTS) throw new Error('Too many redirects.');
+        currentParsed = parsePublicHttpUrl(new URL(location, currentParsed).toString());
+        continue;
+      }
+
+      const contentType = headerValue(result.headers, 'content-type').split(';')[0].trim().toLowerCase() || 'application/octet-stream';
+      const contentRange = headerValue(result.headers, 'content-range');
+      const rangeTotal = contentRange.match(/\/(\d+)\s*$/)?.[1];
+      const lenHeader = headerValue(result.headers, 'content-length');
+      const contentLength = rangeTotal
+        ? Number(rangeTotal)
+        : lenHeader && /^\d+$/.test(lenHeader)
+          ? Number(lenHeader)
+          : null;
+
+      return {
+        finalUrl: currentParsed.toString(),
+        status: result.status,
+        contentType,
+        contentLength,
+        bytes: result.bytes,
+      };
+    }
+    throw new Error('Too many redirects.');
+  }
+
+  app.post('/api/probe/magic', createRateLimitMiddleware(inspectLimiter, 'magic-probe'), async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+    const fileName = typeof body.fileName === 'string' ? body.fileName.slice(0, 200) : undefined;
+    if (!rawUrl) {
+      res.status(400).json({ error: 'A valid http:// or https:// URL is required.' });
+      return;
+    }
+    try {
+      const probed = await readMagicHeaderBytes(rawUrl);
+      const verdict = identifyResourceMultiEvidence({
+        url: probed.finalUrl,
+        fileName,
+        declaredMime: probed.contentType,
+        magicBytes: probed.bytes,
+      });
+      res.json({
+        url: rawUrl,
+        finalUrl: probed.finalUrl,
+        httpStatus: probed.status,
+        bytesInspected: probed.bytes.length,
+        contentLength: probed.contentLength,
+        declaredMime: probed.contentType,
+        verdict,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Magic probe failed.';
+      res.status(isBadInputError(msg) ? 400 : 502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/intelligence/analyze', createRateLimitMiddleware(inspectLimiter, 'intelligence'), async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+    const discoveryLevel =
+      body.discoveryLevel === 'instant' ||
+      body.discoveryLevel === 'smart' ||
+      body.discoveryLevel === 'deep' ||
+      body.discoveryLevel === 'expert'
+        ? body.discoveryLevel
+        : 'smart';
+
+    if (!rawUrl) {
+      res.status(400).json({ error: 'A valid http:// or https:// URL is required.' });
+      return;
+    }
+    try {
+      const followed = await fetchFollowedPageWithDedup(rawUrl);
+      const { lastResult, finalUrl } = followed;
+      const isHtml = lastResult.contentType.includes('html');
+      const reader = isHtml ? extractPageReaderContent(lastResult.bodyText, finalUrl) : null;
+
+      const docReport = analyzeDocumentFromHtml({
+        url: finalUrl,
+        contentType: lastResult.contentType,
+        html: isHtml ? lastResult.bodyText : '',
+        title: reader?.title || extractTitle(lastResult.bodyText) || undefined,
+        dir: reader?.dir,
+        lang: reader?.lang,
+        textBlockCount: reader?.blocks.length ?? 0,
+      });
+
+      const candidates: RawDiscoveredCandidate[] = [];
+      if (!isHtml) {
+        candidates.push({
+          url: finalUrl,
+          declaredMime: lastResult.contentType,
+          sizeBytes: lastResult.contentLength,
+          detector: 'network-direct-response',
+        });
+      }
+
+      if (reader) {
+        for (const lk of reader.links) {
+          const looksLikeFileOrMedia =
+            /\.(?:mp4|m4v|mkv|webm|mov|avi|flv|ts|m3u8|mpd|mp3|m4a|aac|flac|ogg|opus|wav|pdf|docx?|xlsx?|pptx?|odt|ods|odp|epub|mobi|zip|rar|7z|tar|gz|iso|apk|exe|msi|dmg|wasm|srt|vtt|ass|ttml|torrent|jpg|jpeg|png|webp|avif|gif|svg|glb|gltf|sqlite|parquet|csv|geojson|dcm|ics|vcf)(?:[?#]|$)/i.test(
+              lk.url,
+            );
+          candidates.push({
+            url: lk.url,
+            title: lk.text,
+            detector: lk.isDownloadable || looksLikeFileOrMedia ? 'uddre-link-extractor' : 'dom-nav-link',
+            kindHint: lk.isDownloadable ? 'FILE' : undefined,
+            isTechnical: !lk.isDownloadable && !looksLikeFileOrMedia,
+          });
+        }
+      }
+
+      // Extract media/stream/font/script/image/subtitle candidates directly from bounded HTML
+      if (isHtml) {
+        const htmlSlice = lastResult.bodyText.slice(0, 300_000);
+        const attrRe = /(?:src|href|data-src|data-url|data-video|data-file|poster)=["']([^"']+)["']/gi;
+        const seen = new Set<string>();
+        let m: RegExpExecArray | null;
+        while ((m = attrRe.exec(htmlSlice)) !== null && candidates.length < 180) {
+          const raw = (m[1] || '').trim();
+          if (!raw || /^(?:#|javascript:|data:|mailto:|tel:|blob:)/i.test(raw)) continue;
+          let resolved: string;
+          try {
+            const u = new URL(raw, finalUrl);
+            if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+            resolved = u.toString();
+          } catch {
+            continue;
+          }
+          const key = resolved.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+
+          const isTech = /\.(?:js|mjs|cjs|css|map|woff2?|ttf|otf|webmanifest)(?:[?#]|$)/i.test(resolved);
+          const isInteresting =
+            isTech ||
+            /\.(?:mp4|m4v|mkv|webm|mov|avi|flv|ts|m3u8|mpd|mp3|m4a|aac|flac|ogg|opus|wav|pdf|docx?|xlsx?|pptx?|odt|ods|odp|epub|mobi|zip|rar|7z|tar|gz|iso|apk|exe|msi|dmg|wasm|srt|vtt|ass|ttml|torrent|jpg|jpeg|png|webp|avif|gif|svg|glb|gltf|sqlite|parquet|csv|geojson|dcm|ics|vcf)(?:[?#]|$)/i.test(
+              resolved,
+            );
+          if (!isInteresting) continue;
+
+          candidates.push({
+            url: resolved,
+            detector: isTech ? 'dom-technical-detector' : 'dom-media-file-detector',
+            isTechnical: isTech,
+            isSegment: /\.(?:m4s)(?:[?#]|$)/i.test(resolved),
+          });
+        }
+
+        // Detect DRM signaling hints honestly (classification only — never circumvention)
+        if (/widevine|com\.widevine\.alpha|playready|com\.microsoft\.playready|fairplay|com\.apple\.fps|clearkey/i.test(htmlSlice)) {
+          candidates.push({
+            url: finalUrl,
+            title: 'DRM / Encrypted Stream Signaling Detected',
+            detector: 'protection-classifier',
+            kindHint: 'DRM',
+            protectionSystem: /widevine/i.test(htmlSlice)
+              ? 'Widevine'
+              : /playready/i.test(htmlSlice)
+                ? 'PlayReady'
+                : /fairplay/i.test(htmlSlice)
+                  ? 'FairPlay'
+                  : 'EME / ClearKey',
+          });
+        }
+      }
+
+      const graph = buildUniversalResourceGraph({
+        pageUrl: finalUrl,
+        pageTitle: reader?.title || docReport.title || finalUrl,
+        candidates,
+        document: docReport,
+        discoveryLevel,
+      });
+
+      res.json({
+        graph,
+        readerBlocks: reader?.blocks ?? [],
+        readerDescription: reader?.description ?? '',
+        httpStatus: lastResult.status,
+        contentType: lastResult.contentType,
+        runtimeLimits: {
+          mode: 'web+server',
+          supportsMagicProbe: true,
+          supportsAuthorizedTextExport: true,
+          supportsNativeAndroidWebView: false,
+          supportsDrmBypass: false,
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Intelligence analysis failed.';
       res.status(isBadInputError(msg) ? 400 : 502).json({ error: msg });
     }
   });

@@ -33,6 +33,7 @@ import {
   Shield,
   ShieldAlert,
   Sliders,
+  Sparkles,
   Star,
   Trash2,
   X,
@@ -56,6 +57,7 @@ import { ACTIVE_STATES, canPause, canResume } from '../logic/listLogic';
 import { usePowerFast } from '../store/usePowerFastStore';
 import { FileNameText, formatItemBytes, formatItemSpeed, Modal, SegmentMiniBar } from './Common';
 import { XrayInspectorModal } from './XrayInspectorModal';
+import { ResourceExplorerModal } from './ResourceExplorerModal';
 import { fmt } from '../i18n/strings';
 import { JS_DOM_COLLECTOR_BOOKMARKLET } from '../logic/trackerHosts';
 
@@ -274,6 +276,7 @@ export function BrowserView() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [mediaOpen, setMediaOpen] = useState(false);
   const [xrayOpen, setXrayOpen] = useState(false);
+  const [explorerOpen, setExplorerOpen] = useState(false);
   const [mediaOnlyLog, setMediaOnlyLog] = useState(false);
   // Default closed so the browser opens as a clean, full-page Chrome-style viewport
   const [downloadsPaneOpen, setDownloadsPaneOpen] = useState(false);
@@ -1248,11 +1251,21 @@ export function BrowserView() {
           <Star className={`w-4 h-4 ${activeBookmark ? 'fill-primary text-primary' : 'text-on-surface-variant'}`} />
         </button>
       )}
+      <button
+        type="button"
+        onClick={() => setExplorerOpen(true)}
+        className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary-container/60 px-2.5 py-1 text-xs font-semibold text-primary hover:bg-primary-container cursor-pointer shrink-0"
+        title={isRtl ? 'مستكشف الموارد والذكاء الشامل' : 'Universal Resource Explorer'}
+        aria-label={isRtl ? 'مستكشف الموارد والذكاء الشامل' : 'Universal Resource Explorer'}
+      >
+        <Sparkles className="w-3.5 h-3.5 shrink-0" />
+        <span className="hidden sm:inline">{isRtl ? 'الموارد' : 'Explorer'}</span>
+      </button>
       {activeTab.url && !isSearchTab && (
         <button
           type="button"
           onClick={() => setXrayOpen(true)}
-          className="hidden md:inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary-container/60 px-2.5 py-1 text-xs font-semibold text-primary hover:bg-primary-container cursor-pointer shrink-0"
+          className="hidden md:inline-flex items-center gap-1 rounded-full border border-outline-variant bg-surface-card px-2.5 py-1 text-xs font-semibold text-on-surface-variant hover:bg-surface-container cursor-pointer shrink-0"
           title={s.xrayTitle}
         >
           <ScanSearch className="w-3.5 h-3.5 shrink-0" />
@@ -2290,6 +2303,12 @@ export function BrowserView() {
         url={activeTab.url}
         onClose={() => setXrayOpen(false)}
         initialSample={currentSample}
+      />
+
+      <ResourceExplorerModal
+        open={explorerOpen}
+        url={activeTab.url}
+        onClose={() => setExplorerOpen(false)}
       />
     </div>
   );
