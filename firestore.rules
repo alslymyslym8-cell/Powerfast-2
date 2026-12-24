@@ -1,0 +1,205 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.email is string && data.email.size() <= 254
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSyncSummary(data, userId) {
+      return data.keys().hasAll(['ownerId', 'schemaVersion', 'queueCount', 'bookmarksCount', 'siteRulesCount', 'watchesCount', 'snapshotsCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schemaVersion', 'queueCount', 'bookmarksCount', 'siteRulesCount', 'watchesCount', 'snapshotsCount', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10
+        && data.queueCount is int && data.queueCount >= 0 && data.queueCount <= 500
+        && data.bookmarksCount is int && data.bookmarksCount >= 0 && data.bookmarksCount <= 500
+        && data.siteRulesCount is int && data.siteRulesCount >= 0 && data.siteRulesCount <= 500
+        && data.watchesCount is int && data.watchesCount >= 0 && data.watchesCount <= 200
+        && data.snapshotsCount is int && data.snapshotsCount >= 0 && data.snapshotsCount <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBookmark(data, userId) {
+      return data.keys().hasAll(['ownerId', 'title', 'url', 'isFolder', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'url', 'isFolder', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.title is string && data.title.size() <= 200
+        && data.url is string && data.url.size() <= 2048
+        && data.isFolder is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSiteRule(data, userId) {
+      return data.keys().hasAll(['ownerId', 'site', 'javascript', 'images', 'adblock', 'desktopMode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'site', 'javascript', 'images', 'adblock', 'desktopMode', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.site is string && data.site.size() >= 1 && data.site.size() <= 253
+        && data.javascript is bool
+        && data.images is bool
+        && data.adblock is bool
+        && data.desktopMode is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQueueItem(data, userId) {
+      return data.keys().hasAll(['ownerId', 'url', 'fileName', 'state', 'mimeType', 'checksum', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'url', 'fileName', 'state', 'mimeType', 'checksum', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.url is string && data.url.size() >= 1 && data.url.size() <= 2048
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255
+        && data.state is string && data.state.size() <= 40
+        && data.mimeType is string && data.mimeType.size() <= 120
+        && data.checksum is string && data.checksum.size() <= 160
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPageWatch(data, userId) {
+      return data.keys().hasAll(['ownerId', 'url', 'title', 'intervalMinutes', 'enabled', 'lastResourceCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'url', 'title', 'intervalMinutes', 'enabled', 'lastResourceCount', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.url is string && data.url.size() >= 1 && data.url.size() <= 2048
+        && data.title is string && data.title.size() <= 200
+        && data.intervalMinutes is int && data.intervalMinutes in [15, 60, 360, 1440]
+        && data.enabled is bool
+        && data.lastResourceCount is int && data.lastResourceCount >= 0 && data.lastResourceCount <= 5000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidXraySnapshot(data, userId) {
+      return data.keys().hasAll(['ownerId', 'url', 'title', 'httpStatus', 'resourceCount', 'scannedAtMillis', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'url', 'title', 'httpStatus', 'resourceCount', 'scannedAtMillis', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.url is string && data.url.size() >= 1 && data.url.size() <= 2048
+        && data.title is string && data.title.size() <= 200
+        && data.httpStatus is int && data.httpStatus >= 0 && data.httpStatus <= 599
+        && data.resourceCount is int && data.resourceCount >= 0 && data.resourceCount <= 5000
+        && data.scannedAtMillis is int && data.scannedAtMillis >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/profile/{docId} {
+      allow get: if isOwner(userId) && isValidId(docId) && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId) && isValidId(docId) && isValidProfile(incoming(), userId)
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId) && isValidId(docId) && isValidProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(docId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/sync/{docId} {
+      allow get: if isOwner(userId) && isValidId(docId) && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId) && isValidId(docId) && isValidSyncSummary(incoming(), userId)
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId) && isValidId(docId) && isValidSyncSummary(incoming(), userId)
+        && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['schemaVersion', 'queueCount', 'bookmarksCount', 'siteRulesCount', 'watchesCount', 'snapshotsCount', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(docId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/bookmarks/{bookmarkId} {
+      allow get: if isOwner(userId) && isValidId(bookmarkId) && existing().ownerId == request.auth.uid;
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId) && isValidId(bookmarkId) && isValidBookmark(incoming(), userId)
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId) && isValidId(bookmarkId) && isValidBookmark(incoming(), userId)
+        && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'url', 'isFolder', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(bookmarkId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/siteRules/{ruleId} {
+      allow get: if isOwner(userId) && isValidId(ruleId) && existing().ownerId == request.auth.uid;
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId) && isValidId(ruleId) && isValidSiteRule(incoming(), userId)
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId) && isValidId(ruleId) && isValidSiteRule(incoming(), userId)
+        && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['site', 'javascript', 'images', 'adblock', 'desktopMode', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(ruleId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/queueMeta/{itemId} {
+      allow get: if isOwner(userId) && isValidId(itemId) && existing().ownerId == request.auth.uid;
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId) && isValidId(itemId) && isValidQueueItem(incoming(), userId)
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId) && isValidId(itemId) && isValidQueueItem(incoming(), userId)
+        && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['url', 'fileName', 'state', 'mimeType', 'checksum', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(itemId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/pageWatches/{watchId} {
+      allow get: if isOwner(userId) && isValidId(watchId) && existing().ownerId == request.auth.uid;
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId) && isValidId(watchId) && isValidPageWatch(incoming(), userId)
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId) && isValidId(watchId) && isValidPageWatch(incoming(), userId)
+        && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['url', 'title', 'intervalMinutes', 'enabled', 'lastResourceCount', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(watchId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/xraySnapshots/{snapId} {
+      allow get: if isOwner(userId) && isValidId(snapId) && existing().ownerId == request.auth.uid;
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId) && isValidId(snapId) && isValidXraySnapshot(incoming(), userId)
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId) && isValidId(snapId) && isValidXraySnapshot(incoming(), userId)
+        && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['url', 'title', 'httpStatus', 'resourceCount', 'scannedAtMillis', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(snapId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}

@@ -1,0 +1,130 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* PowerFast Downloader exact colour tokens from app/src/main/kotlin/com/powerfast/downloader/ui/theme/Theme.kt */
+:root {
+  --pf-primary: #0B5F86;
+  --pf-on-primary: #FFFFFF;
+  --pf-primary-container: #CCE6F5;
+  --pf-on-primary-container: #00344D;
+  --pf-secondary: #4A5560;
+  --pf-on-secondary: #FFFFFF;
+  --pf-secondary-container: #DCE4EA;
+  --pf-on-secondary-container: #15202B;
+  --pf-bg: #F8FAFB;
+  --pf-on-surface: #15202B;
+  --pf-on-surface-variant: #4A5560;
+  --pf-surface-variant: #E3E8EC;
+  --pf-surface-lowest: #FFFFFF;
+  --pf-surface-low: #F2F5F7;
+  --pf-surface-container: #ECF0F3;
+  --pf-surface-high: #E6EBEE;
+  --pf-surface-highest: #E0E5E9;
+  --pf-outline: #8A97A3;
+  --pf-outline-variant: #C6CED5;
+  --pf-error: #8E2116;
+  --pf-on-error: #FFFFFF;
+  --pf-error-container: #FFDAD4;
+  --pf-on-error-container: #410001;
+  --pf-success-container: #CFEBDB;
+  --pf-on-success-container: #1E6B45;
+  --pf-warning-container: #FCE3C8;
+  --pf-on-warning-container: #8A4B0C;
+}
+
+.dark {
+  --pf-primary: #8DCDF1;
+  --pf-on-primary: #00344D;
+  --pf-primary-container: #004C6E;
+  --pf-on-primary-container: #CCE6F5;
+  --pf-secondary: #BCC7D1;
+  --pf-on-secondary: #26313B;
+  --pf-secondary-container: #3C4752;
+  --pf-on-secondary-container: #DCE4EA;
+  --pf-bg: #0F1418;
+  --pf-on-surface: #E1E6EA;
+  --pf-on-surface-variant: #BFC8D0;
+  --pf-surface-variant: #3F4850;
+  --pf-surface-lowest: #0A0F12;
+  --pf-surface-low: #171D21;
+  --pf-surface-container: #1B2125;
+  --pf-surface-high: #252B30;
+  --pf-surface-highest: #30363B;
+  --pf-outline: #89939C;
+  --pf-outline-variant: #3F4850;
+  --pf-error: #FFB4A8;
+  --pf-on-error: #690002;
+  --pf-error-container: #8E2116;
+  --pf-on-error-container: #FFDAD4;
+  --pf-success-container: #1E4D35;
+  --pf-on-success-container: #B4E5C8;
+  --pf-warning-container: #5A3510;
+  --pf-on-warning-container: #FFD9B3;
+}
+
+@theme inline {
+  --color-primary: var(--pf-primary);
+  --color-on-primary: var(--pf-on-primary);
+  --color-primary-container: var(--pf-primary-container);
+  --color-on-primary-container: var(--pf-on-primary-container);
+  --color-secondary: var(--pf-secondary);
+  --color-on-secondary: var(--pf-on-secondary);
+  --color-secondary-container: var(--pf-secondary-container);
+  --color-on-secondary-container: var(--pf-on-secondary-container);
+  --color-bg: var(--pf-bg);
+  --color-on-surface: var(--pf-on-surface);
+  --color-on-surface-variant: var(--pf-on-surface-variant);
+  --color-surface-variant: var(--pf-surface-variant);
+  --color-surface-lowest: var(--pf-surface-lowest);
+  --color-surface-low: var(--pf-surface-low);
+  --color-surface-container: var(--pf-surface-container);
+  --color-surface-high: var(--pf-surface-high);
+  --color-surface-highest: var(--pf-surface-highest);
+  --color-outline: var(--pf-outline);
+  --color-outline-variant: var(--pf-outline-variant);
+  --color-error: var(--pf-error);
+  --color-on-error: var(--pf-on-error);
+  --color-error-container: var(--pf-error-container);
+  --color-on-error-container: var(--pf-on-error-container);
+  --color-success-container: var(--pf-success-container);
+  --color-on-success-container: var(--pf-on-success-container);
+  --color-warning-container: var(--pf-warning-container);
+  --color-on-warning-container: var(--pf-on-warning-container);
+  --font-sans: "IBM Plex Sans Arabic", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--pf-bg);
+    color: var(--pf-on-surface);
+    font-family: var(--font-sans);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.animate-indeterminate {
+  animation: indeterminate 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-indeterminate {
+    animation: none;
+    width: 100% !important;
+  }
+}

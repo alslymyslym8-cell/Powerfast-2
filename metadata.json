@@ -1,0 +1,8 @@
+{
+  "name": "PowerFast Downloader",
+  "description": "Arabic-first download manager with segmented queue, torrent client, HLS/DASH stream downloader, and built-in media capture browser.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

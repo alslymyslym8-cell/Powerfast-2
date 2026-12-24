@@ -1,0 +1,321 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private owner-only user profile metadata for cloud sync.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "SyncSummary": {
+      "title": "SyncSummary",
+      "description": "Compact metadata summary describing a user's last multi-device sync.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schemaVersion": {
+          "type": "integer"
+        },
+        "queueCount": {
+          "type": "integer"
+        },
+        "bookmarksCount": {
+          "type": "integer"
+        },
+        "siteRulesCount": {
+          "type": "integer"
+        },
+        "watchesCount": {
+          "type": "integer"
+        },
+        "snapshotsCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "schemaVersion",
+        "queueCount",
+        "bookmarksCount",
+        "siteRulesCount",
+        "watchesCount",
+        "snapshotsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncedBookmark": {
+      "title": "SyncedBookmark",
+      "description": "Synced browser bookmark entry belonging to one user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "isFolder": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "url", "isFolder", "createdAt", "updatedAt"]
+    },
+    "SyncedSiteRule": {
+      "title": "SyncedSiteRule",
+      "description": "Synced per-site browser permission rules.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "site": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253
+        },
+        "javascript": {
+          "type": "boolean"
+        },
+        "images": {
+          "type": "boolean"
+        },
+        "adblock": {
+          "type": "boolean"
+        },
+        "desktopMode": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "site", "javascript", "images", "adblock", "desktopMode", "createdAt", "updatedAt"]
+    },
+    "SyncedQueueItem": {
+      "title": "SyncedQueueItem",
+      "description": "Compact download queue metadata (no file bytes, cookies, or tokens).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "state": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "checksum": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "url", "fileName", "state", "mimeType", "checksum", "createdAt", "updatedAt"]
+    },
+    "SyncedPageWatch": {
+      "title": "SyncedPageWatch",
+      "description": "Synced scheduled page watcher configuration metadata.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "intervalMinutes": {
+          "type": "integer",
+          "enum": [15, 60, 360, 1440]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "lastResourceCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "url", "title", "intervalMinutes", "enabled", "lastResourceCount", "createdAt", "updatedAt"]
+    },
+    "SyncedXraySnapshot": {
+      "title": "SyncedXraySnapshot",
+      "description": "Compact X-Ray scan metadata for cross-device scan history timeline.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "httpStatus": {
+          "type": "integer"
+        },
+        "resourceCount": {
+          "type": "integer"
+        },
+        "scannedAtMillis": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "url",
+        "title",
+        "httpStatus",
+        "resourceCount",
+        "scannedAtMillis",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/{docId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Owner-only private profile document."
+    },
+    "/users/{userId}/sync/{docId}": {
+      "schema": { "$ref": "SyncSummary" },
+      "description": "Owner-only sync summary metadata."
+    },
+    "/users/{userId}/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "SyncedBookmark" },
+      "description": "Owner-only synced browser bookmarks."
+    },
+    "/users/{userId}/siteRules/{ruleId}": {
+      "schema": { "$ref": "SyncedSiteRule" },
+      "description": "Owner-only synced per-site browser rules."
+    },
+    "/users/{userId}/queueMeta/{itemId}": {
+      "schema": { "$ref": "SyncedQueueItem" },
+      "description": "Owner-only synced download queue metadata (no secrets or file bytes)."
+    },
+    "/users/{userId}/pageWatches/{watchId}": {
+      "schema": { "$ref": "SyncedPageWatch" },
+      "description": "Owner-only synced scheduled page watchers."
+    },
+    "/users/{userId}/xraySnapshots/{snapId}": {
+      "schema": { "$ref": "SyncedXraySnapshot" },
+      "description": "Owner-only synced X-Ray scan history metadata."
+    }
+  }
+}
