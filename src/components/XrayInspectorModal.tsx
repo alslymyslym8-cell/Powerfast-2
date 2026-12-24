@@ -4,6 +4,7 @@ import {
   Archive,
   Bell,
   BellOff,
+  BookOpen,
   Check,
   CheckCircle2,
   Code2,
@@ -13,26 +14,32 @@ import {
   FileText,
   Filter,
   Globe,
+  HeartPulse,
   Layers,
   Lock,
   Network,
   Pencil,
+  Printer,
   RotateCw,
+  Rss,
   ScanSearch,
   Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Table2,
   X,
 } from 'lucide-react';
 import {
   InspectAccessStatus,
+  LinkHealthResult,
   ProbeResult,
   WatchIntervalMinutes,
   XrayReport,
   XrayResource,
   XrayResourceCategory,
+  XrayTable,
 } from '../types/models';
 import { SampleBrowserPage } from '../data/seedData';
 import { formatNum, isHttpUrl, isStreamUrl } from '../logic/format';
@@ -40,9 +47,22 @@ import { downloadAndExportZip, ZipProgress } from '../logic/zipExport';
 import { usePowerFast } from '../store/usePowerFastStore';
 import { fmt } from '../i18n/strings';
 import { FileNameText, formatItemBytes } from './Common';
+import { BUILTIN_TRACKER_HOST_COUNT, JS_DOM_COLLECTOR_BOOKMARKLET } from '../logic/trackerHosts';
 
-type XrayTab = 'overview' | 'resources' | 'how' | 'network' | 'privacy' | 'export';
+type XrayTab = 'overview' | 'resources' | 'extract' | 'how' | 'network' | 'privacy' | 'export';
 type CategoryFilter = 'ALL' | 'FILE' | 'MEDIA' | 'STREAM' | 'IMAGE' | 'CODE' | 'LINK';
+
+function tableToCsv(table: XrayTable): string {
+  const esc = (cell: string) => {
+    const str = String(cell ?? '');
+    if (/[",\r\n]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
+    return str;
+  };
+  const lines: string[] = [];
+  if (table.headers.length > 0) lines.push(table.headers.map(esc).join(','));
+  for (const row of table.rows) lines.push(row.map(esc).join(','));
+  return lines.join('\r\n');
+}
 
 function categoryMatches(cat: XrayResourceCategory, filter: CategoryFilter): boolean {
   if (filter === 'ALL') return true;
@@ -229,6 +249,7 @@ export function XrayInspectorModal({
 }) {
   const {
     s,
+    isRtl,
     arabicDigits,
     listPrefs,
     browserSettings,
@@ -236,10 +257,11 @@ export function XrayInspectorModal({
     setActiveRoute,
     openAddModal,
     openStreamPicker,
+    openInBrowser,
     addBatch,
     probe,
-    updateSitePermission,
-    incrementBlocked,
+    toggleBlockedHost,
+    recordBlockedForUrl,
     xraySnapshots,
     saveXraySnapshot,
     pageWatches,
@@ -262,6 +284,9 @@ export function XrayInspectorModal({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [probeLoading, setProbeLoading] = useState<Record<string, boolean>>({});
   const [probeResults, setProbeResults] = useState<Record<string, ProbeResult>>({});
+  const [healthBusy, setHealthBusy] = useState(false);
+  const [healthResults, setHealthResults] = useState<Record<string, LinkHealthResult>>({});
+  const [scanRenderMode, setScanRenderMode] = useState<'static' | 'js'>('static');
 
   // Network tab filter
   const [headerQuery, setHeaderQuery] = useState('');
@@ -279,6 +304,10 @@ export function XrayInspectorModal({
   const [watchInterval, setWatchInterval] = useState<WatchIntervalMinutes>(60);
 
   const prevSnapshotsRef = useRef<Record<string, XrayReport>>({});
+  const xraySnapshotsRef = useRef(xraySnapshots);
+  xraySnapshotsRef.current = xraySnapshots;
+  const blockedHostsRef = useRef(browserSettings.blockedHosts ?? []);
+  blockedHostsRef.current = browserSettings.blockedHosts ?? [];
   const abortRef = useRef<AbortController | null>(null);
 
   const activeWatch = useMemo(
@@ -338,7 +367,7 @@ export function XrayInspectorModal({
       abortRef.current = controller;
       setLoading(true);
 
-      const blockedHosts = sitePermissions.filter((p) => p.adblock).map((p) => p.site.toLowerCase());
+      const blockedHosts = blockedHostsRef.current;
 
       try {
         const res = await fetch('/api/xray', {
@@ -348,6 +377,7 @@ export function XrayInspectorModal({
             url: targetUrl,
             adblockEnabled: adblockForSite,
             blockedHosts,
+            renderMode: scanRenderMode,
           }),
           signal: controller.signal,
         });
@@ -356,7 +386,7 @@ export function XrayInspectorModal({
           throw new Error(data.error || `HTTP ${res.status}`);
         }
         const prevInMem = prevSnapshotsRef.current[targetUrl];
-        const prevPersisted = xraySnapshots[targetUrl] ?? xraySnapshots[data.finalUrl];
+        const prevPersisted = xraySnapshotsRef.current[targetUrl] ?? xraySnapshotsRef.current[data.finalUrl];
         const prevUrls = prevInMem
           ? prevInMem.resources.map((r) => r.url)
           : prevPersisted?.resourceUrls ?? null;
@@ -386,9 +416,10 @@ export function XrayInspectorModal({
         setEditedNames({});
         setEditingId(null);
         setProbeResults({});
+        setHealthResults({});
         setBatchTouched(false);
         if (data.privacy.blockedCount > 0) {
-          incrementBlocked(data.privacy.blockedCount);
+          recordBlockedForUrl(data.finalUrl || targetUrl, data.privacy.blockedCount);
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -401,7 +432,7 @@ export function XrayInspectorModal({
         }
       }
     },
-    [browserSettings.adblockEnabled, getSitePerm, incrementBlocked, initialSample, s.addUrlInvalid, s.inspectErrorTitle, sitePermissions],
+    [browserSettings.adblockEnabled, getSitePerm, initialSample, recordBlockedForUrl, s.addUrlInvalid, s.inspectErrorTitle, saveXraySnapshot],
   );
 
   useEffect(() => {
@@ -554,10 +585,11 @@ export function XrayInspectorModal({
   };
 
   const toggleSelectAllVisible = () => {
-    const allSelected = filteredResources.length > 0 && filteredResources.every((r) => selectedIds[r.id]);
+    const selectable = filteredResources.filter((r) => !r.blocked && isHttpUrl(r.url));
+    const allSelected = selectable.length > 0 && selectable.every((r) => selectedIds[r.id]);
     setSelectedIds((prev) => {
       const next = { ...prev };
-      for (const r of filteredResources) {
+      for (const r of selectable) {
         if (allSelected) delete next[r.id];
         else next[r.id] = true;
       }
@@ -565,12 +597,55 @@ export function XrayInspectorModal({
     });
   };
 
-  const handleToggleHost = (host: string, currentlyBlocked: boolean) => {
+  const eligibleHealthUrls = useMemo(
+    () => Array.from(new Set(filteredResources.filter((r) => !r.blocked && isHttpUrl(r.url)).map((r) => r.url))),
+    [filteredResources],
+  );
+  const checkedHealthCount = useMemo(
+    () => eligibleHealthUrls.filter((u) => Boolean(healthResults[u])).length,
+    [eligibleHealthUrls, healthResults],
+  );
+  const remainingHealthUrls = useMemo(
+    () => eligibleHealthUrls.filter((u) => !healthResults[u]),
+    [eligibleHealthUrls, healthResults],
+  );
+
+  const handleBatchHealthCheck = async (onlyUnchecked = false) => {
+    const source = onlyUnchecked && remainingHealthUrls.length > 0 ? remainingHealthUrls : eligibleHealthUrls;
+    const urls = source.slice(0, 20);
+    if (urls.length === 0) return;
+    setHealthBusy(true);
+    try {
+      const res = await fetch('/api/probe/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ urls }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { results?: LinkHealthResult[] };
+      if (Array.isArray(data.results)) {
+        const next: Record<string, LinkHealthResult> = {};
+        for (const item of data.results) next[item.url] = item;
+        setHealthResults((prev) => ({ ...prev, ...next }));
+        const dead = data.results.filter((x) => x.verdict === 'DEAD' || x.verdict === 'ERROR').length;
+        const left = Math.max(0, eligibleHealthUrls.length - (checkedHealthCount + data.results.filter((x) => !healthResults[x.url]).length));
+        showToast(
+          isRtl
+            ? `تم فحص ${data.results.length} رابط (${dead} معطّل)${left > 0 ? ` — متبقٍ ${left}` : ''}`
+            : `Checked ${data.results.length} links (${dead} dead/error)${left > 0 ? ` — ${left} remaining` : ''}`,
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Health check failed');
+    } finally {
+      setHealthBusy(false);
+    }
+  };
+
+  const handleToggleHost = (host: string) => {
     if (!host) return;
-    const nextAdblock = !currentlyBlocked;
-    updateSitePermission(host, { adblock: nextAdblock });
-    if (nextAdblock) incrementBlocked(1);
-    showToast(`${nextAdblock ? s.xrayBlockHost : s.xrayAllowHost}: ${host}`);
+    const added = toggleBlockedHost(host);
+    showToast(`${added ? s.xrayBlockHost : s.xrayAllowHost}: ${host}`);
   };
 
   const accessBadge = (status: InspectAccessStatus) => {
@@ -635,6 +710,7 @@ export function XrayInspectorModal({
   const tabs: Array<{ id: XrayTab; label: string; Icon: React.FC<{ className?: string }> }> = [
     { id: 'overview', label: s.xrayTabOverview, Icon: Layers },
     { id: 'resources', label: `${s.xrayTabResources}${report ? ` (${formatNum(report.resources.length, arabicDigits)})` : ''}`, Icon: Download },
+    { id: 'extract', label: isRtl ? 'البيانات والقارئ' : 'Data & Reader', Icon: BookOpen },
     { id: 'how', label: s.xrayTabHow, Icon: Code2 },
     { id: 'network', label: s.xrayTabNetwork, Icon: Network },
     { id: 'privacy', label: s.xrayTabPrivacy, Icon: Shield },
@@ -721,6 +797,30 @@ export function XrayInspectorModal({
                 </div>
               )
             )}
+            <div className="hidden sm:flex items-center rounded-xl border border-outline-variant bg-surface-container overflow-hidden text-[11px] font-semibold">
+              <button
+                type="button"
+                onClick={() => setScanRenderMode('static')}
+                className={`px-2 py-1.5 cursor-pointer ${scanRenderMode === 'static' ? 'bg-primary text-on-primary' : 'text-on-surface-variant'}`}
+              >
+                {isRtl ? 'ثابت' : 'Static'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setScanRenderMode('js')}
+                className={`px-2 py-1.5 cursor-pointer ${scanRenderMode === 'js' ? 'bg-primary text-on-primary' : 'text-on-surface-variant'}`}
+              >
+                JS
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => copyText(JS_DOM_COLLECTOR_BOOKMARKLET)}
+              title={isRtl ? 'نسخ أداة جمع روابط JavaScript (Bookmarklet)' : 'Copy JS DOM Collector Bookmarklet'}
+              className="hidden md:inline-flex items-center gap-1 rounded-xl border border-outline-variant bg-surface-container px-2.5 py-1.5 text-[11px] font-medium hover:bg-surface-container-high cursor-pointer"
+            >
+              {isRtl ? 'أداة JS' : 'JS Collector'}
+            </button>
             <button
               type="button"
               disabled={loading}
@@ -955,13 +1055,51 @@ export function XrayInspectorModal({
                     </div>
                     <button
                       type="button"
+                      disabled={healthBusy || eligibleHealthUrls.length === 0}
+                      onClick={() => { void handleBatchHealthCheck(remainingHealthUrls.length > 0 && checkedHealthCount > 0); }}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-primary/40 bg-primary-container/40 px-3 py-2 text-xs font-medium text-primary hover:bg-primary-container disabled:opacity-50 cursor-pointer shrink-0"
+                    >
+                      <HeartPulse className={`w-3.5 h-3.5 ${healthBusy ? 'animate-pulse' : ''}`} />
+                      <span>
+                        {healthBusy
+                          ? (isRtl ? 'جاري الفحص…' : 'Checking…')
+                          : remainingHealthUrls.length > 0 && checkedHealthCount > 0
+                            ? (isRtl ? `فحص الـ ${Math.min(20, remainingHealthUrls.length)} التالية` : `Check next ${Math.min(20, remainingHealthUrls.length)}`)
+                            : (isRtl ? 'فحص صحة الروابط' : 'Check Health')}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={toggleSelectAllVisible}
                       className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-outline-variant bg-surface-card px-3 py-2 text-xs font-medium hover:bg-surface-container cursor-pointer shrink-0"
                     >
                       <Filter className="w-3.5 h-3.5" />
-                      <span>{s.actionSelectAll} ({formatNum(filteredResources.length, arabicDigits)})</span>
+                      <span>{s.actionSelectAll} ({formatNum(filteredResources.filter((r) => !r.blocked && isHttpUrl(r.url)).length, arabicDigits)})</span>
                     </button>
                   </div>
+                  {(report?.jsRenderNote || (eligibleHealthUrls.length > 20 && remainingHealthUrls.length > 0)) && (
+                    <div className="space-y-1.5">
+                      {report?.jsRenderNote && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/40 bg-warning-container/40 px-3 py-2 text-[11px] text-on-surface">
+                          <span>{report.jsRenderNote}</span>
+                          <button
+                            type="button"
+                            onClick={() => copyText(JS_DOM_COLLECTOR_BOOKMARKLET)}
+                            className="rounded-lg border border-outline-variant bg-surface-card px-2 py-1 font-semibold hover:bg-surface-container cursor-pointer shrink-0"
+                          >
+                            {isRtl ? 'نسخ أداة JS' : 'Copy JS Bookmarklet'}
+                          </button>
+                        </div>
+                      )}
+                      {eligibleHealthUrls.length > 0 && (checkedHealthCount > 0 || eligibleHealthUrls.length > 20) && (
+                        <div className="rounded-xl border border-outline-variant bg-surface-container-low px-3 py-1.5 text-[11px] text-on-surface-variant">
+                          {isRtl
+                            ? `تم فحص ${checkedHealthCount} من أصل ${eligibleHealthUrls.length} رابط${remainingHealthUrls.length > 0 ? ` — متبقٍ ${remainingHealthUrls.length} غير مفحوص (يُفحص 20 في كل دفعة).` : ' — اكتمل الفحص.'} • قائمة الحظر المدمجة: ${BUILTIN_TRACKER_HOST_COUNT} نطاقاً.`
+                            : `Checked ${checkedHealthCount} of ${eligibleHealthUrls.length} links${remainingHealthUrls.length > 0 ? ` — ${remainingHealthUrls.length} unchecked (max 20 per batch).` : ' — complete.'} • Built-in tracker list: ${BUILTIN_TRACKER_HOST_COUNT} domains.`}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Category Filter Chips */}
                   <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
@@ -1078,6 +1216,23 @@ export function XrayInspectorModal({
                                   <span>{r.mimeType}</span>
                                   <span className="font-mono">{r.sourceTag}</span>
                                 </div>
+                                {healthResults[r.url] && (() => {
+                                  const h = healthResults[r.url];
+                                  const cls =
+                                    h.verdict === 'OK'
+                                      ? 'bg-success-container text-on-success-container'
+                                      : h.verdict === 'REDIRECT' || h.verdict === 'EXPIRING'
+                                        ? 'bg-warning-container text-on-warning-container'
+                                        : 'bg-error-container text-on-error-container';
+                                  return (
+                                    <div className={`inline-flex flex-wrap items-center gap-2 rounded-lg px-2.5 py-1 text-[11px] font-medium tabular-nums ${cls}`}>
+                                      <span>{h.verdict} · HTTP {h.status || '—'} · {h.elapsedMillis}ms</span>
+                                      {h.totalBytes != null && <span>{formatItemBytes(h.totalBytes, listPrefs.sizeUnits, arabicDigits)}</span>}
+                                      {h.expiringHint && <span>({h.expiringHint})</span>}
+                                      {h.redirected && <span>→ {getHost(h.finalUrl)}</span>}
+                                    </div>
+                                  );
+                                })()}
                                 {probed && (
                                   <div
                                     className={`rounded-lg px-2.5 py-1 text-[11px] tabular-nums ${
@@ -1360,8 +1515,8 @@ export function XrayInspectorModal({
                         <div className="p-4 text-xs text-on-surface-variant">{s.xrayNoResults}</div>
                       ) : (
                         report.privacy.domains.map((d) => {
-                          const perm = getSitePerm(d.host);
-                          const isBlocked = perm ? perm.adblock : d.isTracker;
+                          const cleanHost = d.host.toLowerCase().replace(/^www\./, '');
+                          const isBlocked = (browserSettings.blockedHosts ?? []).includes(cleanHost);
                           return (
                             <div key={d.host} className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
                               <div className="min-w-0 space-y-1">
@@ -1369,13 +1524,15 @@ export function XrayInspectorModal({
                                   <Globe className="w-3.5 h-3.5 text-primary shrink-0" />
                                   <span dir="ltr" className="font-mono font-semibold break-all">{d.host}</span>
                                   <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                                    d.isTracker
-                                      ? 'bg-error-container text-error'
-                                      : d.isThirdParty
-                                        ? 'bg-warning-container text-warning'
-                                        : 'bg-primary-container text-primary'
+                                    isBlocked
+                                      ? 'bg-error-container text-on-error-container'
+                                      : d.isTracker
+                                        ? 'bg-error-container/70 text-error'
+                                        : d.isThirdParty
+                                          ? 'bg-warning-container text-on-warning-container'
+                                          : 'bg-primary-container text-primary'
                                   }`}>
-                                    {d.isTracker ? s.xrayTracker : d.isThirdParty ? s.xrayThirdParty : s.xrayFirstParty}
+                                    {isBlocked ? (isRtl ? 'محظور' : 'BLOCKED') : d.isTracker ? s.xrayTracker : d.isThirdParty ? s.xrayThirdParty : s.xrayFirstParty}
                                   </span>
                                 </div>
                                 <div className="text-[11px] text-on-surface-variant tabular-nums">
@@ -1384,7 +1541,7 @@ export function XrayInspectorModal({
                               </div>
                               <button
                                 type="button"
-                                onClick={() => handleToggleHost(d.host, isBlocked)}
+                                onClick={() => handleToggleHost(d.host)}
                                 className={`shrink-0 rounded-xl px-3 py-1.5 text-[11px] font-semibold cursor-pointer border ${
                                   isBlocked
                                     ? 'border-success/50 bg-success-container/40 text-success'
@@ -1398,6 +1555,175 @@ export function XrayInspectorModal({
                         })
                       )}
                     </div>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB: DATA, FEEDS, DISCOVERY & READER */}
+              {tab === 'extract' && (
+                <div className="space-y-4">
+                  {/* Structured HTML Tables */}
+                  <div className="rounded-2xl border border-outline-variant/60 bg-surface-card p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold flex items-center gap-1.5 text-primary">
+                        <Table2 className="w-4 h-4" />
+                        <span>{isRtl ? `الجداول المستخرجة (${report.tables?.length ?? 0})` : `Extracted HTML Tables (${report.tables?.length ?? 0})`}</span>
+                      </h3>
+                    </div>
+                    {!report.tables || report.tables.length === 0 ? (
+                      <p className="text-xs text-on-surface-variant">{isRtl ? 'لا توجد جداول بيانات في HTML لهذه الصفحة.' : 'No HTML data tables were found on this page.'}</p>
+                    ) : (
+                      <div className="space-y-3">
+                        {report.tables.map((tbl) => (
+                          <div key={tbl.id} className="rounded-xl border border-outline-variant/60 overflow-hidden">
+                            <div className="flex items-center justify-between gap-2 px-3 py-2 bg-surface-container/60 border-b border-outline-variant/40 text-xs">
+                              <span className="font-semibold truncate">{tbl.caption || tbl.id} ({tbl.rows.length})</span>
+                              <button
+                                type="button"
+                                onClick={() => triggerBlobDownload(`${safeDownloadStem(report.finalUrl)}-${tbl.id}.csv`, tableToCsv(tbl), 'text/csv;charset=utf-8')}
+                                className="inline-flex items-center gap-1 rounded-lg bg-primary px-2.5 py-1 text-[11px] font-medium text-on-primary cursor-pointer shrink-0"
+                              >
+                                <Download className="w-3 h-3" />
+                                <span>CSV</span>
+                              </button>
+                            </div>
+                            <div className="overflow-x-auto max-h-56">
+                              <table className="w-full text-xs">
+                                {tbl.headers.length > 0 && (
+                                  <thead className="bg-surface-container/40 border-b border-outline-variant/40">
+                                    <tr>
+                                      {tbl.headers.map((h, hi) => (
+                                        <th key={hi} className="text-start px-3 py-2 font-semibold whitespace-nowrap">{h}</th>
+                                      ))}
+                                    </tr>
+                                  </thead>
+                                )}
+                                <tbody className="divide-y divide-outline-variant/30">
+                                  {tbl.rows.slice(0, 20).map((row, ri) => (
+                                    <tr key={ri}>
+                                      {row.map((cell, ci) => (
+                                        <td key={ci} className="px-3 py-1.5 whitespace-nowrap max-w-[260px] truncate">{cell}</td>
+                                      ))}
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* RSS / Atom / JSON Feeds */}
+                  <div className="rounded-2xl border border-outline-variant/60 bg-surface-card p-4 space-y-2.5">
+                    <h3 className="text-xs font-semibold flex items-center gap-1.5 text-primary">
+                      <Rss className="w-4 h-4" />
+                      <span>{isRtl ? `الخلاصات (RSS / Atom / JSON) (${report.feeds?.length ?? 0})` : `Feeds (${report.feeds?.length ?? 0})`}</span>
+                    </h3>
+                    {!report.feeds || report.feeds.length === 0 ? (
+                      <p className="text-xs text-on-surface-variant">{isRtl ? 'لم يتم العثور على خلاصات RSS أو Atom.' : 'No RSS, Atom, or JSON feeds detected.'}</p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {report.feeds.map((f) => (
+                          <div key={f.url} className="flex items-center justify-between gap-2 rounded-xl border border-outline-variant/60 bg-surface-container/40 px-3 py-2 text-xs">
+                            <div className="min-w-0">
+                              <div className="font-semibold truncate">{f.title || f.type}</div>
+                              <div dir="ltr" className="text-[11px] font-mono text-on-surface-variant truncate">{f.url}</div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="rounded-full bg-primary-container px-2 py-0.5 text-[10px] font-semibold text-primary">{f.type}</span>
+                              <button type="button" onClick={() => copyText(f.url)} className="rounded-lg border border-outline-variant px-2 py-1 text-[11px] cursor-pointer">
+                                <Copy className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* robots.txt & sitemap.xml Discovery */}
+                  <div className="rounded-2xl border border-outline-variant/60 bg-surface-card p-4 space-y-2.5">
+                    <h3 className="text-xs font-semibold flex items-center gap-1.5 text-primary">
+                      <Globe className="w-4 h-4" />
+                      <span>{isRtl ? 'ملفات الاستكشاف (robots.txt & sitemap.xml)' : 'Discovery (robots.txt & sitemap.xml)'}</span>
+                    </h3>
+                    {!report.discovery ? (
+                      <p className="text-xs text-on-surface-variant">{isRtl ? 'لا تتوفر بيانات استكشاف لهذه الصفحة.' : 'No discovery data available for this scan.'}</p>
+                    ) : (
+                      <div className="space-y-3 text-xs">
+                        {report.discovery.robotsFound && (
+                          <div className="space-y-1">
+                            <div className="font-semibold" dir="ltr">{report.discovery.robotsUrl}</div>
+                            <pre dir="ltr" className="rounded-xl bg-surface-container/70 border border-outline-variant/50 p-3 font-mono text-[11px] max-h-40 overflow-auto whitespace-pre-wrap break-words">{report.discovery.robotsPreview}</pre>
+                          </div>
+                        )}
+                        {report.discovery.sitemapUrls.length > 0 && (
+                          <div className="space-y-1">
+                            <div className="font-semibold">{isRtl ? 'خرائط الموقع (Sitemaps):' : 'Sitemaps:'}</div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {report.discovery.sitemapUrls.map((su) => (
+                                <button key={su} type="button" onClick={() => openInBrowser(su)} dir="ltr" className="rounded-lg border border-outline-variant bg-surface-container px-2.5 py-1 text-[11px] font-mono hover:bg-surface-container-high cursor-pointer">
+                                  {su}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {report.discovery.sitemapSampleUrls.length > 0 && (
+                          <div className="space-y-1">
+                            <div className="font-semibold">{isRtl ? `عينة روابط من خريطة الموقع (${report.discovery.sitemapSampleUrls.length}):` : `Sitemap Sample URLs (${report.discovery.sitemapSampleUrls.length}):`}</div>
+                            <div className="max-h-44 overflow-y-auto divide-y divide-outline-variant/30 rounded-xl border border-outline-variant/50">
+                              {report.discovery.sitemapSampleUrls.map((u) => (
+                                <div key={u} className="flex items-center justify-between gap-2 px-3 py-1.5">
+                                  <span dir="ltr" className="font-mono text-[11px] truncate">{u}</span>
+                                  <button type="button" onClick={() => openInBrowser(u)} className="text-[11px] text-primary hover:underline shrink-0 cursor-pointer">
+                                    {isRtl ? 'فتح' : 'Open'}
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {!report.discovery.robotsFound && report.discovery.sitemapUrls.length === 0 && (
+                          <p className="text-xs text-on-surface-variant">{isRtl ? 'لم يتم العثور على robots.txt أو sitemap.xml عام.' : 'No public robots.txt or sitemap.xml found.'}</p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Clean Article Reader / Markdown Export */}
+                  <div className="rounded-2xl border border-outline-variant/60 bg-surface-card p-4 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold flex items-center gap-1.5 text-primary">
+                        <BookOpen className="w-4 h-4" />
+                        <span>{isRtl ? 'وضع القراءة النظيف والتصدير (Markdown)' : 'Clean Reader & Markdown Export'}</span>
+                      </h3>
+                      {report.reader && (
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] text-on-surface-variant tabular-nums">
+                            {formatNum(report.reader.wordCount, arabicDigits)} {isRtl ? 'كلمة' : 'words'} · {formatNum(report.reader.readingMinutes, arabicDigits)} min
+                          </span>
+                          <button type="button" onClick={() => copyText(report.reader!.markdown)} className="inline-flex items-center gap-1 rounded-lg border border-outline-variant px-2 py-1 text-[11px] cursor-pointer">
+                            <Copy className="w-3 h-3" />
+                            <span>MD</span>
+                          </button>
+                          <button type="button" onClick={() => triggerBlobDownload(`${safeDownloadStem(report.finalUrl)}.md`, report.reader!.markdown, 'text/markdown;charset=utf-8')} className="inline-flex items-center gap-1 rounded-lg bg-primary px-2.5 py-1 text-[11px] text-on-primary cursor-pointer">
+                            <Download className="w-3 h-3" />
+                            <span>.md</span>
+                          </button>
+                          <button type="button" onClick={() => window.print()} className="inline-flex items-center gap-1 rounded-lg border border-outline-variant px-2 py-1 text-[11px] cursor-pointer" title={isRtl ? 'طباعة' : 'Print'}>
+                            <Printer className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    {!report.reader ? (
+                      <p className="text-xs text-on-surface-variant">{isRtl ? 'لا يتوفر نص مقال مستخرج لهذه الصفحة.' : 'No clean reader text was extracted for this page.'}</p>
+                    ) : (
+                      <pre className="rounded-xl bg-surface-container/60 border border-outline-variant/50 p-3 text-xs leading-relaxed max-h-64 overflow-y-auto whitespace-pre-wrap break-words font-sans">{report.reader.markdown}</pre>
+                    )}
                   </div>
                 </div>
               )}
@@ -1440,6 +1766,21 @@ export function XrayInspectorModal({
                       }}
                       className="w-full rounded-xl border border-outline-variant bg-surface-container/50 p-3 font-mono text-xs outline-none focus:border-primary"
                     />
+                    {Object.keys(editedNames).some((k) => editedNames[k]?.trim()) && (
+                      <div className="rounded-xl border border-primary/30 bg-primary-container/20 px-3 py-2 text-[11px] space-y-1">
+                        <div className="font-semibold text-primary">
+                          {isRtl ? 'الأسماء المخصصة التي ستُطبّق عند الإضافة أو التصدير:' : 'Custom filenames applied on queue / ZIP export:'}
+                        </div>
+                        {report.resources
+                          .filter((r) => editedNames[r.id]?.trim())
+                          .map((r) => (
+                            <div key={r.id} className="flex items-center gap-2 font-mono truncate">
+                              <span className="font-semibold">{editedNames[r.id].trim()}</span>
+                              <span className="text-on-surface-variant truncate" dir="ltr">← {r.url}</span>
+                            </div>
+                          ))}
+                      </div>
+                    )}
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"

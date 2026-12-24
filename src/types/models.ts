@@ -130,6 +130,10 @@ export interface DownloadItem {
   pageUrl?: string | null;
   forced?: boolean;
   isRealDownload?: boolean;
+  hasStoredPreview?: boolean;
+  persistedPartialBytes?: number;
+  persistedStorageKind?: 'opfs' | 'idb' | null;
+  retryAttempts?: number;
 }
 
 export interface EditRequest {
@@ -540,6 +544,10 @@ export interface StreamEntry {
   failureCode?: RefusalReason | null;
   audioLabel?: string | null;
   subtitleLabel?: string | null;
+  audioUrl?: string | null;
+  subtitleUrl?: string | null;
+  audioFileName?: string | null;
+  subtitleFileName?: string | null;
   createdAtMillis: number;
   isReal?: boolean;
   initUrl?: string | null;
@@ -622,6 +630,7 @@ export interface BrowserSettings {
   adblockAutoUpdate: boolean;
   adblockIntervalDays: number;
   blockedTotal: number;
+  blockedHosts?: string[];
   searchEngine: 'DUCKDUCKGO' | 'GOOGLE' | 'STARTPAGE' | 'BRAVE';
   homePage: string;
 }
@@ -650,6 +659,9 @@ export interface InspectResult {
   media: DetectedMedia[];
   network: NetworkLogEntry[];
   blockedCount?: number;
+  renderMode?: 'static' | 'js';
+  jsRenderAvailable?: boolean;
+  jsRenderNote?: string | null;
 }
 
 export type XrayResourceCategory =
@@ -780,6 +792,9 @@ export interface XrayReport {
   feeds?: XrayFeed[];
   discovery?: XrayDiscovery;
   reader?: XrayReaderContent;
+  renderMode?: 'static' | 'js';
+  jsRenderAvailable?: boolean;
+  jsRenderNote?: string | null;
 }
 
 export type WatchIntervalMinutes = 15 | 60 | 360 | 1440;

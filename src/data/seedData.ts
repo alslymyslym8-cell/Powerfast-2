@@ -36,6 +36,7 @@ import {
   WaitReason,
 } from '../types/models';
 import { guessMimeType } from '../logic/format';
+import { BUILTIN_TRACKER_HOST_COUNT } from '../logic/trackerHosts';
 
 const MB = 1024 * 1024;
 
@@ -211,7 +212,7 @@ export const DEFAULT_SETTINGS: Settings = {
   lowSpaceThresholdBytes: 200 * MB,
   exactAlarms: true,
   dailyWindow: null,
-  engineMode: 'auto',
+  engineMode: 'real',
 };
 
 export const DEFAULT_ENGINE_OPTIONS: EngineOptions = {
@@ -499,7 +500,8 @@ export const DEFAULT_BROWSER_SETTINGS: BrowserSettings = {
   popupBlocker: true,
   adblockAutoUpdate: true,
   adblockIntervalDays: 7,
-  blockedTotal: 142,
+  blockedTotal: 0,
+  blockedHosts: [],
   searchEngine: 'DUCKDUCKGO',
   homePage: 'about:blank',
 };
@@ -519,22 +521,12 @@ export const INITIAL_HISTORY: HistoryEntry[] = [
 export const INITIAL_ADBLOCK_SOURCES: AdblockSource[] = [
   {
     id: 'src-builtin',
-    name: 'PowerFast Starter Hosts',
+    name: 'PowerFast Built-in Tracker List',
     url: '',
     builtIn: true,
     enabled: true,
-    hostCount: 1248,
-    lastSuccessMillis: Date.now() - 86400000,
-    licence: 'CC0-1.0',
-  },
-  {
-    id: 'src-steven',
-    name: 'StevenBlack Hosts (Unified)',
-    url: 'https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts',
-    builtIn: false,
-    enabled: true,
-    hostCount: 142310,
-    lastSuccessMillis: Date.now() - 86400000 * 2,
+    hostCount: BUILTIN_TRACKER_HOST_COUNT,
+    lastSuccessMillis: Date.now(),
     licence: 'MIT',
   },
 ];

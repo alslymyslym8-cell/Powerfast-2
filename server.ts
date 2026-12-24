@@ -7,6 +7,16 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
+import {
+  BandwidthBudgetTracker,
+  BoundedTtlCache,
+  ConcurrencyGuard,
+  SessionAuthVault,
+  SlidingWindowLimiter,
+  createRateLimitMiddleware,
+  getClientIp,
+} from './server/security';
+import { ShareBridge } from './server/shareBridge';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,8 +29,14 @@ const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 8000;
 const DOWNLOAD_TIMEOUT_MS = 30000;
 const MAX_HTML_BYTES = 1_500_000;
-const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024; // 100 MiB proxy safety cap
+const DEFAULT_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024; // 100 MiB default proxy safety cap
+const envMaxBytes = Number(process.env.MAX_DOWNLOAD_BYTES || '');
+const MAX_DOWNLOAD_BYTES =
+  Number.isFinite(envMaxBytes) && envMaxBytes >= 10 * 1024 * 1024
+    ? Math.min(Math.floor(envMaxBytes), 500 * 1024 * 1024)
+    : DEFAULT_MAX_DOWNLOAD_BYTES;
 const MAX_MEDIA_ITEMS = 50;
+const JS_RENDER_ENDPOINT = (process.env.JS_RENDER_ENDPOINT || '').trim();
 
 const BLOCKED_HOSTNAMES = new Set([
   'localhost',
@@ -355,10 +371,36 @@ function singleFetch(
 function openStreamRequest(
   parsed: URL,
   target: { address: string; family: 4 | 6 },
+  extraHeaders?: { range?: string; ifRange?: string; vaultHeaders?: Record<string, string> },
 ): Promise<{ req: http.ClientRequest; res: IncomingMessage }> {
   const isHttps = parsed.protocol === 'https:';
   const port = parsed.port ? Number(parsed.port) : isHttps ? 443 : 80;
   const reqPath = `${parsed.pathname}${parsed.search}`;
+
+  const reqHeaders: Record<string, string> = {
+    Host: parsed.host,
+    'User-Agent': 'PowerFastDownloader/1.0 (+public-file-fetch)',
+    Accept: '*/*',
+    'Accept-Encoding': 'identity',
+    Connection: 'close',
+  };
+  if (extraHeaders?.vaultHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders.vaultHeaders)) {
+      const clean = v.replace(/[\r\n]/g, '').trim();
+      if (!clean) continue;
+      if (k === 'user-agent') reqHeaders['User-Agent'] = clean;
+      else if (k === 'authorization') reqHeaders.Authorization = clean;
+      else if (k === 'cookie') reqHeaders.Cookie = clean;
+      else if (k === 'referer') reqHeaders.Referer = clean;
+      else if (k === 'x-api-key') reqHeaders['X-Api-Key'] = clean;
+    }
+  }
+  if (extraHeaders?.range && /^bytes=\d+-\d*$/.test(extraHeaders.range)) {
+    reqHeaders.Range = extraHeaders.range;
+    if (extraHeaders.ifRange && extraHeaders.ifRange.length <= 200) {
+      reqHeaders['If-Range'] = extraHeaders.ifRange;
+    }
+  }
 
   return new Promise((resolve, reject) => {
     const client = isHttps ? https : http;
@@ -371,13 +413,7 @@ function openStreamRequest(
         method: 'GET',
         timeout: DOWNLOAD_TIMEOUT_MS,
         servername: isHttps && net.isIP(parsed.hostname) === 0 ? parsed.hostname : undefined,
-        headers: {
-          Host: parsed.host,
-          'User-Agent': 'PowerFastDownloader/1.0 (+public-file-fetch)',
-          Accept: '*/*',
-          'Accept-Encoding': 'identity',
-          Connection: 'close',
-        },
+        headers: reqHeaders,
       },
       (res) => resolve({ req, res }),
     );
@@ -2154,15 +2190,234 @@ function isBadInputError(msg: string): boolean {
   );
 }
 
+function isSameOriginUiRequest(req: express.Request): boolean {
+  const host = (req.headers.host || '').toLowerCase();
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+  const referer = typeof req.headers.referer === 'string' ? req.headers.referer : '';
+  if (origin) {
+    try {
+      return new URL(origin).host.toLowerCase() === host;
+    } catch {
+      return false;
+    }
+  }
+  if (referer) {
+    try {
+      return new URL(referer).host.toLowerCase() === host;
+    } catch {
+      return false;
+    }
+  }
+  const secFetchSite = typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : '';
+  return secFetchSite === 'same-origin' || req.headers['x-powerfast-ui'] === '1';
+}
+
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '16kb' }));
+  app.set('trust proxy', 1);
+  app.use(
+    express.json({
+      limit: '32kb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBodyText?: string }).rawBodyText = buf.toString('utf8');
+      },
+    }),
+  );
 
-  app.post('/api/inspect', async (req, res) => {
+  // Server-side rate limiters, concurrency caps, daily byte budgets, and bounded TTL caches
+  const inspectLimiter = new SlidingWindowLimiter({ windowMs: 60_000, maxRequests: 30, label: 'inspect' });
+  const xrayLimiter = new SlidingWindowLimiter({ windowMs: 60_000, maxRequests: 15, label: 'xray' });
+  const probeLimiter = new SlidingWindowLimiter({ windowMs: 60_000, maxRequests: 60, label: 'probe' });
+  const batchProbeLimiter = new SlidingWindowLimiter({ windowMs: 60_000, maxRequests: 10, label: 'probe-batch' });
+  const downloadLimiter = new SlidingWindowLimiter({ windowMs: 60_000, maxRequests: 40, label: 'download' });
+  const bridgeLimiter = new SlidingWindowLimiter({ windowMs: 60_000, maxRequests: 60, label: 'bridge' });
+  const vaultLimiter = new SlidingWindowLimiter({ windowMs: 60_000, maxRequests: 40, label: 'vault' });
+
+  const envDailyBudgetBytes = Number(process.env.DAILY_IP_BUDGET_BYTES || '');
+  const dailyBudgetBytes =
+    Number.isFinite(envDailyBudgetBytes) && envDailyBudgetBytes >= 100 * 1024 * 1024
+      ? Math.floor(envDailyBudgetBytes)
+      : 2 * 1024 * 1024 * 1024;
+  const bandwidthBudget = new BandwidthBudgetTracker(dailyBudgetBytes);
+  const concurrencyGuard = new ConcurrencyGuard(16, 4, 3);
+
+  const inspectCache = new BoundedTtlCache<Record<string, unknown>>(3 * 60_000, 120);
+  const xrayCache = new BoundedTtlCache<Record<string, unknown>>(3 * 60_000, 80);
+  const probeCache = new BoundedTtlCache<Record<string, unknown>>(2 * 60_000, 250);
+  const streamCache = new BoundedTtlCache<Record<string, unknown>>(2 * 60_000, 120);
+
+  const authVault = new SessionAuthVault();
+  const shareBridge = new ShareBridge(process.env.POWERFAST_BRIDGE_TOKEN);
+
+  app.get('/robots.txt', (_req, res) => {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send('User-agent: *\nDisallow: /api/\nAllow: /\n');
+  });
+
+  app.get('/api/status', (req, res) => {
+    const ip = getClientIp(req);
+    const budget = bandwidthBudget.canConsume(ip);
+    res.json({
+      ok: true,
+      maxDownloadBytes: MAX_DOWNLOAD_BYTES,
+      dailyIpBudgetBytes: bandwidthBudget.maxBytesPerIp,
+      remainingIpBudgetBytes: budget.remainingBytes,
+      concurrency: concurrencyGuard.stats(),
+      rateLimitsPerMin: {
+        inspect: 30,
+        xray: 15,
+        probe: 60,
+        probeBatch: 10,
+        download: 40,
+        bridge: 60,
+      },
+      caches: {
+        inspect: inspectCache.size(),
+        xray: xrayCache.size(),
+        probe: probeCache.size(),
+        stream: streamCache.size(),
+      },
+      jsRenderAvailable: Boolean(JS_RENDER_ENDPOINT),
+      bridgePendingCount: shareBridge.pendingCount(),
+    });
+  });
+
+  // Ephemeral in-memory per-domain Session Auth Vault (never persisted to disk or localStorage)
+  app.post('/api/vault/session', createRateLimitMiddleware(vaultLimiter, 'vault'), (_req, res) => {
+    const token = authVault.createSession();
+    res.json({ token, ttlHours: 4 });
+  });
+
+  app.get('/api/vault/hosts', createRateLimitMiddleware(vaultLimiter, 'vault'), (req, res) => {
+    const token = typeof req.headers['x-vault-token'] === 'string' ? req.headers['x-vault-token'] : '';
+    if (!token) {
+      res.status(401).json({ error: 'Missing session vault token.' });
+      return;
+    }
+    res.json({ hosts: authVault.listHosts(token) });
+  });
+
+  app.post('/api/vault/hosts', createRateLimitMiddleware(vaultLimiter, 'vault'), (req, res) => {
+    const token = typeof req.headers['x-vault-token'] === 'string' ? req.headers['x-vault-token'] : '';
+    if (!token) {
+      res.status(401).json({ error: 'Missing session vault token.' });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const host = typeof body.host === 'string' ? body.host : '';
+    const headers = body.headers && typeof body.headers === 'object' ? (body.headers as Record<string, unknown>) : {};
+    const saved = authVault.setEntry(token, host, headers);
+    if (!saved) {
+      res.status(400).json({ error: 'Provide a valid public hostname and at least one supported header.' });
+      return;
+    }
+    res.json({
+      host: saved.host,
+      headerNames: Object.keys(saved.headers),
+      expiresAt: saved.expiresAt,
+      hosts: authVault.listHosts(token),
+    });
+  });
+
+  app.delete('/api/vault/hosts/:host', createRateLimitMiddleware(vaultLimiter, 'vault'), (req, res) => {
+    const token = typeof req.headers['x-vault-token'] === 'string' ? req.headers['x-vault-token'] : '';
+    if (!token) {
+      res.status(401).json({ error: 'Missing session vault token.' });
+      return;
+    }
+    const deleted = authVault.deleteEntry(token, String(req.params.host || ''));
+    res.json({ deleted, hosts: authVault.listHosts(token) });
+  });
+
+  app.delete('/api/vault/session', createRateLimitMiddleware(vaultLimiter, 'vault'), (req, res) => {
+    const token = typeof req.headers['x-vault-token'] === 'string' ? req.headers['x-vault-token'] : '';
+    if (token) authVault.clearSession(token);
+    res.json({ cleared: true });
+  });
+
+  // Companion Extension <-> App Authenticated Share Bridge
+  app.get('/api/bridge/token', createRateLimitMiddleware(bridgeLimiter, 'bridge'), (req, res) => {
+    if (!isSameOriginUiRequest(req)) {
+      res.status(403).json({ error: 'Bridge token can only be read by the same-origin PowerFast UI.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ token: shareBridge.getToken(), pendingCount: shareBridge.pendingCount() });
+  });
+
+  app.post('/api/bridge/rotate', createRateLimitMiddleware(bridgeLimiter, 'bridge'), (req, res) => {
+    const rawBody = (req as express.Request & { rawBodyText?: string }).rawBodyText || '';
+    const authed =
+      shareBridge.authorize(
+        typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+        typeof req.headers['x-powerfast-signature'] === 'string' ? req.headers['x-powerfast-signature'] : undefined,
+        rawBody,
+      ) || isSameOriginUiRequest(req);
+    if (!authed) {
+      res.status(401).json({ error: 'Unauthorized bridge token rotation.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ token: shareBridge.rotateToken(), pendingCount: shareBridge.pendingCount() });
+  });
+
+  app.post('/api/bridge/enqueue', createRateLimitMiddleware(bridgeLimiter, 'bridge'), async (req, res) => {
+    const rawBody = (req as express.Request & { rawBodyText?: string }).rawBodyText || '';
+    const ok = shareBridge.authorize(
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+      typeof req.headers['x-powerfast-signature'] === 'string' ? req.headers['x-powerfast-signature'] : undefined,
+      rawBody,
+    );
+    if (!ok) {
+      res.status(401).json({ error: 'Invalid or missing bridge Bearer token or HMAC signature.' });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+    try {
+      const parsed = parsePublicHttpUrl(rawUrl);
+      const rawHost = parsed.hostname;
+      const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+      if (net.isIP(host) !== 0 && isBlockedIp(host)) {
+        throw new Error('Private or reserved IP addresses are not allowed.');
+      }
+      await resolveSafeTarget(parsed);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid public URL.' });
+      return;
+    }
+    const item = shareBridge.enqueue({
+      url: rawUrl,
+      title: typeof body.title === 'string' ? body.title : undefined,
+      pageUrl: typeof body.pageUrl === 'string' ? body.pageUrl : undefined,
+      source: typeof body.source === 'string' ? body.source : 'extension',
+    });
+    res.status(202).json({ accepted: true, item, pendingCount: shareBridge.pendingCount() });
+  });
+
+  app.get('/api/bridge/poll', createRateLimitMiddleware(bridgeLimiter, 'bridge'), (req, res) => {
+    const ok = shareBridge.authorize(
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+      undefined,
+      '',
+    );
+    if (!ok) {
+      res.status(401).json({ error: 'Valid Bearer bridge token is required.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const items = shareBridge.drain();
+    res.json({ items, pendingCount: shareBridge.pendingCount() });
+  });
+
+  app.post('/api/inspect', createRateLimitMiddleware(inspectLimiter, 'inspect'), async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const rawUrl = body.url;
     const adblockEnabled = body.adblockEnabled !== false;
+    const noCache = body.noCache === true;
+    const renderMode = body.renderMode === 'js' ? 'js' : 'static';
     const extraBlocked = Array.isArray(body.blockedHosts)
       ? body.blockedHosts.filter((x): x is string => typeof x === 'string').slice(0, 100)
       : [];
@@ -2172,19 +2427,49 @@ async function startServer() {
       return;
     }
 
+    const cacheKey = `${rawUrl.trim()}|ab=${adblockEnabled ? 1 : 0}|blk=${extraBlocked.slice().sort().join(',')}`;
+    if (!noCache) {
+      const cached = inspectCache.get(cacheKey);
+      if (cached) {
+        res.setHeader('X-Cache', 'HIT');
+        res.json({
+          ...cached,
+          renderMode,
+          jsRenderAvailable: Boolean(JS_RENDER_ENDPOINT),
+          jsRenderNote:
+            renderMode === 'js' && !JS_RENDER_ENDPOINT
+              ? 'Headless JS rendering is not configured on this server. Showing static HTML scan — use the JS DOM Collector bookmarklet in your browser tab for SPA pages.'
+              : null,
+        });
+        return;
+      }
+    }
+
     try {
       const result = await inspectUrl(rawUrl, adblockEnabled, extraBlocked);
-      res.json(result);
+      inspectCache.set(cacheKey, result as unknown as Record<string, unknown>);
+      res.setHeader('X-Cache', 'MISS');
+      res.json({
+        ...result,
+        renderMode,
+        jsRenderAvailable: Boolean(JS_RENDER_ENDPOINT),
+        jsRenderNote:
+          renderMode === 'js' && !JS_RENDER_ENDPOINT
+            ? 'Headless JS rendering is not configured on this server. Showing static HTML scan — use the JS DOM Collector bookmarklet in your browser tab for SPA pages.'
+            : null,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Inspection failed.';
       res.status(isBadInputError(msg) ? 400 : 502).json({ error: msg });
     }
   });
 
-  app.post('/api/xray', async (req, res) => {
+  app.post('/api/xray', createRateLimitMiddleware(xrayLimiter, 'xray'), async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const rawUrl = body.url;
     const adblockEnabled = body.adblockEnabled !== false;
+    const noCache = body.noCache === true;
+    const renderMode = body.renderMode === 'js' ? 'js' : 'static';
     const extraBlocked = Array.isArray(body.blockedHosts)
       ? body.blockedHosts.filter((x): x is string => typeof x === 'string').slice(0, 100)
       : [];
@@ -2194,24 +2479,65 @@ async function startServer() {
       return;
     }
 
+    const cacheKey = `${rawUrl.trim()}|ab=${adblockEnabled ? 1 : 0}|blk=${extraBlocked.slice().sort().join(',')}`;
+    if (!noCache) {
+      const cached = xrayCache.get(cacheKey);
+      if (cached) {
+        res.setHeader('X-Cache', 'HIT');
+        res.json({
+          ...cached,
+          renderMode,
+          jsRenderAvailable: Boolean(JS_RENDER_ENDPOINT),
+          jsRenderNote:
+            renderMode === 'js' && !JS_RENDER_ENDPOINT
+              ? 'Headless JS rendering is not configured on this server. Static HTML analysis returned — use the JS DOM Collector bookmarklet for SPA/player-injected links.'
+              : null,
+        });
+        return;
+      }
+    }
+
     try {
       const result = await analyzePageXray(rawUrl, adblockEnabled, extraBlocked);
-      res.json(result);
+      xrayCache.set(cacheKey, result as unknown as Record<string, unknown>);
+      res.setHeader('X-Cache', 'MISS');
+      res.json({
+        ...result,
+        renderMode,
+        jsRenderAvailable: Boolean(JS_RENDER_ENDPOINT),
+        jsRenderNote:
+          renderMode === 'js' && !JS_RENDER_ENDPOINT
+            ? 'Headless JS rendering is not configured on this server. Static HTML analysis returned — use the JS DOM Collector bookmarklet for SPA/player-injected links.'
+            : null,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Deep scan failed.';
       res.status(isBadInputError(msg) ? 400 : 502).json({ error: msg });
     }
   });
 
-  app.post('/api/probe', async (req, res) => {
-    const rawUrl = req.body && typeof req.body === 'object' ? (req.body as { url?: unknown }).url : undefined;
+  app.post('/api/probe', createRateLimitMiddleware(probeLimiter, 'probe'), async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as { url?: unknown; noCache?: unknown }) : {};
+    const rawUrl = body.url;
     if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
       res.status(400).json({ error: 'A valid http:// or https:// URL string is required.' });
       return;
     }
 
+    const cacheKey = rawUrl.trim();
+    if (body.noCache !== true) {
+      const cached = probeCache.get(cacheKey);
+      if (cached) {
+        res.setHeader('X-Cache', 'HIT');
+        res.json(cached);
+        return;
+      }
+    }
+
     try {
-      const result = await probeUrl(rawUrl);
+      const result = await probeUrl(cacheKey);
+      probeCache.set(cacheKey, result as unknown as Record<string, unknown>);
+      res.setHeader('X-Cache', 'MISS');
       res.json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Probe failed.';
@@ -2219,7 +2545,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/probe/batch', async (req, res) => {
+  app.post('/api/probe/batch', createRateLimitMiddleware(batchProbeLimiter, 'probe-batch'), async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? (req.body as { urls?: unknown }) : {};
     const rawUrls = Array.isArray(body.urls)
       ? body.urls.filter((u): u is string => typeof u === 'string' && /^https?:\/\//i.test(u.trim())).map((u) => u.trim())
@@ -2253,7 +2579,9 @@ async function startServer() {
         const target = uniqueUrls[idx];
         const started = Date.now();
         try {
-          const p = await probeUrl(target);
+          const cached = probeCache.get(target) as Awaited<ReturnType<typeof probeUrl>> | null;
+          const p = cached ?? (await probeUrl(target));
+          if (!cached) probeCache.set(target, p as unknown as Record<string, unknown>);
           const expiringHint = detectExpiringLinkHint(p.finalUrl || target);
           const redirected = Boolean(p.finalUrl && p.finalUrl !== target);
           const status = (p as { status?: number }).status ?? (p.error ? 0 : 200);
@@ -2299,7 +2627,7 @@ async function startServer() {
     res.json({ checkedAtMillis: Date.now(), results });
   });
 
-  app.get('/api/download', async (req, res) => {
+  app.get('/api/download', createRateLimitMiddleware(downloadLimiter, 'download'), async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
     const customName = typeof req.query.filename === 'string' ? req.query.filename : '';
     if (!rawUrl.trim()) {
@@ -2307,18 +2635,55 @@ async function startServer() {
       return;
     }
 
+    const clientIp = getClientIp(req);
+    const budget = bandwidthBudget.canConsume(clientIp);
+    if (!budget.allowed) {
+      res.status(429).json({
+        error: 'Daily proxy bandwidth budget reached for your client. Please retry after reset or use the native companion app.',
+      });
+      return;
+    }
+
+    let initialParsed: URL;
+    try {
+      initialParsed = parsePublicHttpUrl(rawUrl.trim());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid URL.' });
+      return;
+    }
+
+    const guard = concurrencyGuard.tryAcquire(clientIp, initialParsed.hostname);
+    if (!guard.ok) {
+      res.status(429).json({ error: guard.reason });
+      return;
+    }
+
     let activeReq: http.ClientRequest | null = null;
-    req.on('close', () => {
+    const cleanup = () => {
+      guard.release();
       if (activeReq && !activeReq.destroyed) activeReq.destroy();
-    });
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+
+    const rawRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+    const safeRange = /^bytes=\d+-\d*$/.test(rawRange) ? rawRange : undefined;
+    const rawIfRange = typeof req.headers['if-range'] === 'string' ? req.headers['if-range'].trim() : '';
+    const safeIfRange = rawIfRange && rawIfRange.length <= 200 ? rawIfRange : undefined;
+    const vaultToken = typeof req.headers['x-vault-token'] === 'string' ? req.headers['x-vault-token'] : undefined;
 
     try {
-      let currentParsed = parsePublicHttpUrl(rawUrl.trim());
+      let currentParsed = initialParsed;
       let upstream: IncomingMessage | null = null;
 
       for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
         const target = await resolveSafeTarget(currentParsed);
-        const opened = await openStreamRequest(currentParsed, target);
+        const vaultHeaders = vaultToken ? authVault.resolveHeaders(vaultToken, currentParsed.hostname) : undefined;
+        const opened = await openStreamRequest(currentParsed, target, {
+          range: safeRange,
+          ifRange: safeIfRange,
+          vaultHeaders,
+        });
         activeReq = opened.req;
         upstream = opened.res;
 
@@ -2335,9 +2700,10 @@ async function startServer() {
 
       if (!upstream) throw new Error('No response received.');
       const status = upstream.statusCode ?? 502;
-      if (status < 200 || status >= 300) {
+      if (status !== 206 && (status < 200 || status >= 300)) {
         upstream.destroy();
-        res.status(status === 401 || status === 403 || status === 404 || status === 429 ? status : 502).json({
+        guard.release();
+        res.status(status === 401 || status === 403 || status === 404 || status === 416 || status === 429 ? status : 502).json({
           error: `Upstream server returned HTTP ${status}.`,
         });
         return;
@@ -2345,10 +2711,15 @@ async function startServer() {
 
       const rawLen = headerValue(upstream.headers, 'content-length');
       const totalBytes = rawLen && /^\d+$/.test(rawLen) ? Number(rawLen) : null;
-      if (totalBytes != null && totalBytes > MAX_DOWNLOAD_BYTES) {
+      const contentRange = headerValue(upstream.headers, 'content-range');
+      const rangeTotalMatch = /\/(\d+)$/.exec(contentRange);
+      const fullSize = rangeTotalMatch ? Number(rangeTotalMatch[1]) : totalBytes;
+      if (fullSize != null && fullSize > MAX_DOWNLOAD_BYTES) {
         upstream.destroy();
+        guard.release();
+        const maxMb = Math.round(MAX_DOWNLOAD_BYTES / (1024 * 1024));
         res.status(413).json({
-          error: `File exceeds the 100 MB web proxy safety limit (${totalBytes} bytes).`,
+          error: `File exceeds the ${maxMb} MB web proxy safety limit (${fullSize} bytes).`,
         });
         return;
       }
@@ -2359,12 +2730,23 @@ async function startServer() {
       );
       const rawCt = headerValue(upstream.headers, 'content-type').split(';')[0].trim().toLowerCase();
       const safeCt = rawCt && !rawCt.includes('text/html') ? rawCt : 'application/octet-stream';
+      const upstreamEtag = headerValue(upstream.headers, 'etag');
+      const acceptRanges = headerValue(upstream.headers, 'accept-ranges').toLowerCase().includes('bytes');
 
+      res.status(status === 206 ? 206 : 200);
       res.setHeader('Content-Type', safeCt);
       res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('X-Resumable', headerValue(upstream.headers, 'accept-ranges').toLowerCase().includes('bytes') ? '1' : '0');
+      res.setHeader('Accept-Ranges', acceptRanges || status === 206 ? 'bytes' : 'none');
+      res.setHeader('X-Resumable', acceptRanges || status === 206 ? '1' : '0');
+      res.setHeader('X-Max-Download-Bytes', String(MAX_DOWNLOAD_BYTES));
+      if (upstreamEtag) {
+        res.setHeader('ETag', upstreamEtag);
+      }
+      if (status === 206 && contentRange) {
+        res.setHeader('Content-Range', contentRange);
+      }
       if (totalBytes != null) {
         res.setHeader('Content-Length', String(totalBytes));
       }
@@ -2372,23 +2754,28 @@ async function startServer() {
       let streamed = 0;
       upstream.on('data', (chunk: Buffer) => {
         streamed += chunk.length;
+        bandwidthBudget.record(clientIp, chunk.length);
         if (streamed > MAX_DOWNLOAD_BYTES) {
-          upstream.destroy();
+          upstream?.destroy();
+          guard.release();
           if (!res.writableEnded) res.end();
           return;
         }
         if (!res.write(chunk)) {
-          upstream.pause();
+          upstream?.pause();
           res.once('drain', () => upstream?.resume());
         }
       });
       upstream.on('end', () => {
+        guard.release();
         if (!res.writableEnded) res.end();
       });
       upstream.on('error', () => {
+        guard.release();
         if (!res.writableEnded) res.end();
       });
     } catch (err) {
+      guard.release();
       const msg = err instanceof Error ? err.message : 'Download failed.';
       if (!res.headersSent) {
         res.status(isBadInputError(msg) ? 400 : 502).json({ error: msg });
@@ -2398,15 +2785,28 @@ async function startServer() {
     }
   });
 
-  app.post('/api/stream/parse', async (req, res) => {
-    const rawUrl = req.body && typeof req.body === 'object' ? (req.body as { url?: unknown }).url : undefined;
+  app.post('/api/stream/parse', createRateLimitMiddleware(inspectLimiter, 'stream-parse'), async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as { url?: unknown; noCache?: unknown }) : {};
+    const rawUrl = body.url;
     if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
       res.status(400).json({ error: 'A valid public http:// or https:// manifest URL is required.' });
       return;
     }
 
+    const cacheKey = rawUrl.trim();
+    if (body.noCache !== true) {
+      const cached = streamCache.get(cacheKey);
+      if (cached) {
+        res.setHeader('X-Cache', 'HIT');
+        res.json(cached);
+        return;
+      }
+    }
+
     try {
-      const manifest = await parsePublicStreamManifest(rawUrl.trim());
+      const manifest = await parsePublicStreamManifest(cacheKey);
+      streamCache.set(cacheKey, manifest as unknown as Record<string, unknown>);
+      res.setHeader('X-Cache', 'MISS');
       res.json(manifest);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to parse stream manifest.';
@@ -2425,6 +2825,26 @@ async function startServer() {
         hmr: false,
       },
       appType: 'spa',
+    });
+    // Vite 6 middlewareMode injects /@vite/client which still attempts an HMR WebSocket
+    // to port 24678 even when hmr: false; skip socket connect while preserving all exports.
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const transformed = await vite.transformRequest('/@vite/client');
+        if (!transformed) {
+          next();
+          return;
+        }
+        const patched = transformed.code
+          .replaceAll('await wsTransport.connect(handlers);', 'return;')
+          .replaceAll('await wsTransport.disconnect();', 'return;')
+          .replaceAll('wsTransport.send(data);', 'return;');
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(patched);
+      } catch (err) {
+        next(err);
+      }
     });
     app.use(vite.middlewares);
   } else {

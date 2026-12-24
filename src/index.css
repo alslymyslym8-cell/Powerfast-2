@@ -17,6 +17,7 @@
   --pf-surface-variant: #E3E8EC;
   --pf-surface-lowest: #FFFFFF;
   --pf-surface-low: #F2F5F7;
+  --pf-surface-card: #FFFFFF;
   --pf-surface-container: #ECF0F3;
   --pf-surface-high: #E6EBEE;
   --pf-surface-highest: #E0E5E9;
@@ -47,6 +48,7 @@
   --pf-surface-variant: #3F4850;
   --pf-surface-lowest: #0A0F12;
   --pf-surface-low: #171D21;
+  --pf-surface-card: #171D21;
   --pf-surface-container: #1B2125;
   --pf-surface-high: #252B30;
   --pf-surface-highest: #30363B;
@@ -72,12 +74,15 @@
   --color-secondary-container: var(--pf-secondary-container);
   --color-on-secondary-container: var(--pf-on-secondary-container);
   --color-bg: var(--pf-bg);
+  --color-surface: var(--pf-bg);
   --color-on-surface: var(--pf-on-surface);
   --color-on-surface-variant: var(--pf-on-surface-variant);
   --color-surface-variant: var(--pf-surface-variant);
   --color-surface-lowest: var(--pf-surface-lowest);
   --color-surface-low: var(--pf-surface-low);
+  --color-surface-card: var(--pf-surface-card);
   --color-surface-container: var(--pf-surface-container);
+  --color-surface-container-high: var(--pf-surface-high);
   --color-surface-high: var(--pf-surface-high);
   --color-surface-highest: var(--pf-surface-highest);
   --color-outline: var(--pf-outline);
@@ -86,8 +91,10 @@
   --color-on-error: var(--pf-on-error);
   --color-error-container: var(--pf-error-container);
   --color-on-error-container: var(--pf-on-error-container);
+  --color-success: var(--pf-on-success-container);
   --color-success-container: var(--pf-success-container);
   --color-on-success-container: var(--pf-on-success-container);
+  --color-warning: var(--pf-on-warning-container);
   --color-warning-container: var(--pf-warning-container);
   --color-on-warning-container: var(--pf-on-warning-container);
   --font-sans: "IBM Plex Sans Arabic", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;

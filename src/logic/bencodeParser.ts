@@ -190,11 +190,11 @@ export async function parseTorrentBytes(input: ArrayBuffer | Uint8Array): Promis
     isPrivate,
   };
 
-  const magnetParams = new URLSearchParams();
-  if (infoHashV1) magnetParams.set('xt', `urn:btih:${infoHashV1}`);
-  magnetParams.set('dn', name);
-  trackers.slice(0, 8).forEach((tr) => magnetParams.append('tr', tr));
-  const magnetUri = infoHashV1 ? `magnet:?${magnetParams.toString()}` : '';
+  const magnetParts: string[] = [];
+  if (infoHashV1) magnetParts.push(`xt=urn:btih:${infoHashV1}`);
+  magnetParts.push(`dn=${encodeURIComponent(name)}`);
+  trackers.slice(0, 8).forEach((tr) => magnetParts.push(`tr=${encodeURIComponent(tr)}`));
+  const magnetUri = infoHashV1 ? `magnet:?${magnetParts.join('&')}` : '';
 
   return { metadata, magnetUri };
 }

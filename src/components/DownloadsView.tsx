@@ -80,6 +80,7 @@ export function DownloadsView({ twoPane }: { twoPane: boolean }) {
     pauseStream,
     resumeStream,
     removeStream,
+    isRtl,
   } = usePowerFast();
 
   const [tab, setTab] = useState<ListTab>('queue');
@@ -148,7 +149,7 @@ export function DownloadsView({ twoPane }: { twoPane: boolean }) {
     <div className="flex h-full flex-col bg-bg relative">
       {/* Demo banner */}
       <div className="border-b border-outline-variant/60 bg-primary-container/50 px-4 py-1.5 text-xs text-on-surface-variant flex items-center justify-between gap-2 shrink-0">
-        <span className="truncate">{s.demoBanner}</span>
+        <span className="leading-snug">{s.demoBanner}</span>
       </div>
 
       {/* Header */}
@@ -417,14 +418,23 @@ export function DownloadsView({ twoPane }: { twoPane: boolean }) {
               {searchQuery ? fmt(s.emptySearch, searchQuery) : downloads.length === 0 ? s.emptyTitle : s.emptyFiltered}
             </div>
             <p className="text-sm text-on-surface-variant max-w-sm">{s.emptyBody}</p>
-            <button
-              type="button"
-              onClick={() => openAddModal()}
-              className="mt-2 inline-flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2 text-sm font-medium text-on-primary cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              <span>{s.actionAddDownload}</span>
-            </button>
+            <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => openAddModal()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2 text-sm font-medium text-on-primary cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{s.actionAddDownload}</span>
+              </button>
+            </div>
+            {downloads.length === 0 && (
+              <p className="pt-1 text-[11px] text-on-surface-variant">
+                {isRtl
+                  ? 'التنزيلات الحقيقية مفعّلة افتراضياً وتُحفظ محلياً في IndexedDB / OPFS.'
+                  : 'Real engine is active by default with persistent IndexedDB / OPFS storage.'}
+              </p>
+            )}
           </div>
         ) : (
           filtered.map((item) => {
@@ -562,9 +572,11 @@ export function DownloadsView({ twoPane }: { twoPane: boolean }) {
           })
         )}
 
-        <div className="pt-2 text-center text-xs text-on-surface-variant tabular-nums">
-          {fmt(s.storageFree, formatItemBytes(freeSpaceBytes, listPrefs.sizeUnits, arabicDigits))}
-        </div>
+        {freeSpaceBytes != null && (
+          <div className="pt-2 text-center text-xs text-on-surface-variant tabular-nums">
+            {fmt(s.storageFree, formatItemBytes(freeSpaceBytes, listPrefs.sizeUnits, arabicDigits))}
+          </div>
+        )}
       </div>
 
       {/* FAB */}

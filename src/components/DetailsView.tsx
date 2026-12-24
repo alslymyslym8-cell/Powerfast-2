@@ -7,6 +7,8 @@ import {
   ChevronUp,
   Copy,
   ExternalLink,
+  Eye,
+  HardDrive,
   MoreVertical,
   Pause,
   Play,
@@ -16,6 +18,7 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
+import { isWritableFilePickerSupported } from '../logic/diskStream';
 import { DownloadItem, DownloadState, FailureKind, NetworkRule } from '../types/models';
 import { formatDateTime, formatDuration, formatNum } from '../logic/format';
 import { averageSpeedOf, canPause, canResume, canRetry, canStartNow, fractionOf, percentOf, whyKindOf } from '../logic/listLogic';
@@ -62,6 +65,8 @@ export function DetailsView({
     copyText,
     openInBrowser,
     openSettings,
+    openPreview,
+    startRealDownloadToDisk,
   } = usePowerFast();
   const [techOpen, setTechOpen] = useState(false);
 
@@ -272,6 +277,29 @@ export function DetailsView({
             <Copy className="w-4 h-4" />
             <span>{s.actionCopyLink}</span>
           </button>
+          {item.state === DownloadState.COMPLETED && item.hasStoredPreview && (
+            <button
+              type="button"
+              onClick={() => openPreview(item.id)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-primary px-3.5 py-2 text-sm font-medium text-on-primary hover:opacity-90 cursor-pointer"
+            >
+              <Eye className="w-4 h-4" />
+              <span>{lang === 'ar' ? 'معاينة الملف' : 'Preview'}</span>
+            </button>
+          )}
+          {item.isRealDownload &&
+            item.state !== DownloadState.COMPLETED &&
+            item.state !== DownloadState.RUNNING &&
+            isWritableFilePickerSupported() && (
+              <button
+                type="button"
+                onClick={() => void startRealDownloadToDisk(item.id)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-primary/40 bg-primary-container/40 px-3.5 py-2 text-sm font-medium text-primary hover:bg-primary-container cursor-pointer"
+              >
+                <HardDrive className="w-4 h-4" />
+                <span>{lang === 'ar' ? 'حفظ مباشر للقرص' : 'Stream to disk'}</span>
+              </button>
+            )}
           <button
             type="button"
             onClick={() => openInBrowser(item.pageUrl || item.url)}
@@ -281,6 +309,13 @@ export function DetailsView({
             <span>{s.openSourcePage}</span>
           </button>
         </div>
+        {item.persistedPartialBytes != null && item.persistedPartialBytes > 0 && item.state !== DownloadState.COMPLETED && (
+          <div className="rounded-xl border border-outline-variant bg-surface-container-low px-3 py-2 text-xs text-on-surface-variant">
+            {lang === 'ar'
+              ? `تم حفظ ${formatItemBytes(item.persistedPartialBytes, listPrefs.sizeUnits, arabicDigits)} على القرص المحلي (${(item.persistedStorageKind ?? 'idb').toUpperCase()}) للاستئناف حتى بعد إعادة تحميل الصفحة.`
+              : `Persisted ${formatItemBytes(item.persistedPartialBytes, listPrefs.sizeUnits, arabicDigits)} on local disk (${(item.persistedStorageKind ?? 'idb').toUpperCase()}) for resume across reloads.`}
+          </div>
+        )}
 
         {/* Why Card for waiting states */}
         {why !== 'PAUSED_OTHER' && !isErrorCard && whyText && (

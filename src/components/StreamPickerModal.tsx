@@ -17,7 +17,7 @@ function isFixtureStreamUrl(raw: string): boolean {
 }
 
 export function StreamPickerModal() {
-  const { s, arabicDigits, listPrefs, settings, streamPickerUrl, closeStreamPicker, addStream, setActiveRoute, showToast } = usePowerFast();
+  const { s, lang, arabicDigits, listPrefs, settings, streamPickerUrl, closeStreamPicker, addStream, setActiveRoute, showToast } = usePowerFast();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [manifest, setManifest] = useState<StreamManifest | null>(null);
@@ -95,6 +95,7 @@ export function StreamPickerModal() {
   const start = () => {
     if (!streamPickerUrl || !manifest || !chosenVariant || !canStart) return;
     const targetName = fileName.trim() || 'stream.mp4';
+    const baseOut = targetName.replace(/\.[^.]+$/, '');
     addStream({
       url: streamPickerUrl,
       fileName: targetName,
@@ -104,6 +105,10 @@ export function StreamPickerModal() {
       estimatedBytes: chosenVariant.estimatedBytes,
       audioLabel: chosenAudio?.name ?? null,
       subtitleLabel: chosenSub?.name ?? null,
+      audioUrl: chosenAudio?.url ?? null,
+      subtitleUrl: chosenSub?.url ?? null,
+      audioFileName: chosenAudio?.url ? `${baseOut}.${chosenAudio.language || 'audio'}.m4a` : null,
+      subtitleFileName: chosenSub?.url ? `${baseOut}.${chosenSub.language || 'sub'}.vtt` : null,
       isReal: manifest.isReal,
       initUrl: chosenVariant.initUrl ?? null,
       segmentUrls: chosenVariant.segmentUrls,
@@ -235,6 +240,14 @@ export function StreamPickerModal() {
                 <option value="">{s.valueNone}</option>
                 {manifest.subtitles.map((sub) => <option key={sub.id} value={sub.id}>{sub.name}</option>)}
               </select>
+            </div>
+          )}
+
+          {manifest.isReal && (
+            <div className="rounded-xl border border-outline-variant bg-surface-container-low p-3 text-[11px] leading-relaxed text-on-surface-variant">
+              {lang === 'ar'
+                ? 'ملاحظة: في المتصفح تُحفَظ المسارات الصوتية والترجمات المنفصلة كملفات مرافقة بجانب الفيديو، كما تُحفَظ مقاطع HLS .ts بصيغتها الأصلية. الدمج في ملف MP4 واحد (remux/mux) يتطلب برنامجاً مرافقاً مع FFmpeg.'
+                : 'Note: In the browser, separate audio/subtitle tracks download as companion files alongside the video, and HLS .ts segments stay .ts. Remuxing or muxing into a single MP4 requires a native FFmpeg companion.'}
             </div>
           )}
         </div>

@@ -54,28 +54,68 @@ function torrentStateLabel(state: TorrentState, s: ReturnType<typeof usePowerFas
   }
 }
 
+function parseMagnetFields(magnet?: string): { hash: string; name: string; trackers: string[] } {
+  if (!magnet) return { hash: '', name: '', trackers: [] };
+  const hashMatch = magnet.match(/[?&]xt=urn:btih:([a-zA-Z0-9]+)/i);
+  const nameMatch = magnet.match(/[?&]dn=([^&]+)/i);
+  const trackers: string[] = [];
+  const trRegex = /[?&]tr=([^&]+)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = trRegex.exec(magnet)) !== null) {
+    try {
+      trackers.push(decodeURIComponent(m[1].replace(/\+/g, ' ')));
+    } catch {
+      trackers.push(m[1]);
+    }
+  }
+  let decodedName = '';
+  if (nameMatch) {
+    try {
+      decodedName = decodeURIComponent(nameMatch[1].replace(/\+/g, ' '));
+    } catch {
+      decodedName = nameMatch[1];
+    }
+  }
+  return {
+    hash: hashMatch ? hashMatch[1].toLowerCase() : '',
+    name: decodedName,
+    trackers,
+  };
+}
+
 export function TorrentAddDialog() {
-  const { s, torrentAddInput, closeTorrentAdd, addTorrent, torrentSettings, setActiveRoute } = usePowerFast();
+  const { s, isRtl, torrentAddInput, closeTorrentAdd, addTorrent, torrentSettings, setActiveRoute } = usePowerFast();
   const [name, setName] = useState('');
   const [sequential, setSequential] = useState(torrentSettings.sequentialByDefault);
-  const [priorities, setPriorities] = useState<FilePriority[]>([FilePriority.NORMAL, FilePriority.NORMAL, FilePriority.HIGH]);
+  const [priorities, setPriorities] = useState<Record<number, FilePriority>>({});
+
+  const parsedMagnet = useMemo(() => parseMagnetFields(torrentAddInput?.magnet), [torrentAddInput?.magnet]);
+  const realMeta = torrentAddInput?.metadata;
 
   const defaultName = useMemo(() => {
     if (!torrentAddInput) return '';
+    if (realMeta?.name) return realMeta.name;
     if (torrentAddInput.fileName) return torrentAddInput.fileName.replace(/\.torrent$/i, '');
-    if (torrentAddInput.magnet) {
-      const m = torrentAddInput.magnet.match(/[?&]dn=([^&]+)/);
-      if (m) return decodeURIComponent(m[1].replace(/\+/g, ' '));
-    }
-    return 'linux-distro-release';
-  }, [torrentAddInput]);
+    if (parsedMagnet.name) return parsedMagnet.name;
+    if (parsedMagnet.hash) return parsedMagnet.hash.slice(0, 12);
+    return 'torrent';
+  }, [torrentAddInput, realMeta?.name, parsedMagnet.name, parsedMagnet.hash]);
 
-  const finalName = name.trim() || defaultName || 'torrent-download';
+  const finalName = name.trim() || defaultName || 'torrent';
+  const finalHash = realMeta?.infoHashV1 || parsedMagnet.hash || `local-${Date.now()}`;
 
   const confirm = () => {
-    const hash = Array.from({ length: 40 }, (_, i) => ((finalName.charCodeAt(i % finalName.length) + i * 7) % 16).toString(16)).join('');
-    addTorrent({ name: finalName, hash, sequential, filePriorities: priorities });
+    const filePriorities = realMeta?.files.map((f) => priorities[f.index] ?? f.priority);
+    addTorrent({
+      name: finalName,
+      hash: finalHash,
+      sequential,
+      filePriorities,
+      metadata: realMeta,
+      trackers: parsedMagnet.trackers,
+    });
     setName('');
+    setPriorities({});
     closeTorrentAdd();
     setActiveRoute('torrents');
   };
@@ -97,25 +137,43 @@ export function TorrentAddDialog() {
           <label className="block text-xs font-medium text-on-surface-variant mb-1">{s.addNameLabel}</label>
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder={defaultName} className="w-full rounded-xl border border-outline-variant bg-surface-container px-3 py-2 text-sm" />
         </div>
+        {finalHash && (
+          <div className="rounded-xl border border-outline-variant/60 bg-surface-container/50 px-3 py-2 text-xs">
+            <div className="text-[11px] text-on-surface-variant mb-0.5">{isRtl ? 'بصمة التجزئة (Info Hash)' : 'Info Hash'}</div>
+            <div dir="ltr" className="font-mono break-all">{finalHash}</div>
+          </div>
+        )}
         <SwitchRow title={s.torrentSequential} checked={sequential} onChange={setSequential} />
-        <div className="space-y-2">
-          <div className="text-xs font-semibold text-on-surface-variant">{s.torrentTabFiles}</div>
-          {[`${finalName}/${finalName}.iso`, `${finalName}/README.txt`, `${finalName}/SHA256SUMS`].map((fp, idx) => (
-            <div key={idx} className="flex items-center justify-between gap-2 rounded-xl border border-outline-variant/60 bg-surface-container/50 px-3 py-2">
-              <span dir="ltr" className="text-xs truncate">{fp}</span>
-              <select
-                value={priorities[idx]}
-                onChange={(e) => setPriorities((p) => p.map((x, i) => (i === idx ? (e.target.value as FilePriority) : x)))}
-                className="rounded-lg border border-outline-variant bg-surface-card px-2 py-1 text-xs"
-              >
-                <option value={FilePriority.SKIP}>Skip</option>
-                <option value={FilePriority.LOW}>Low</option>
-                <option value={FilePriority.NORMAL}>Normal</option>
-                <option value={FilePriority.HIGH}>High</option>
-              </select>
+        {realMeta && realMeta.files.length > 0 ? (
+          <div className="space-y-2">
+            <div className="text-xs font-semibold text-on-surface-variant">
+              {s.torrentTabFiles} ({realMeta.files.length})
             </div>
-          ))}
-        </div>
+            <div className="max-h-52 overflow-y-auto space-y-1.5">
+              {realMeta.files.slice(0, 100).map((f) => (
+                <div key={f.index} className="flex items-center justify-between gap-2 rounded-xl border border-outline-variant/60 bg-surface-container/50 px-3 py-2">
+                  <span dir="ltr" className="text-xs truncate">{f.path}</span>
+                  <select
+                    value={priorities[f.index] ?? f.priority}
+                    onChange={(e) => setPriorities((p) => ({ ...p, [f.index]: e.target.value as FilePriority }))}
+                    className="rounded-lg border border-outline-variant bg-surface-card px-2 py-1 text-xs shrink-0"
+                  >
+                    <option value={FilePriority.SKIP}>{isRtl ? 'تخطي' : 'Skip'}</option>
+                    <option value={FilePriority.LOW}>{isRtl ? 'منخفضة' : 'Low'}</option>
+                    <option value={FilePriority.NORMAL}>{isRtl ? 'عادية' : 'Normal'}</option>
+                    <option value={FilePriority.HIGH}>{isRtl ? 'عالية' : 'High'}</option>
+                  </select>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <p className="text-xs text-on-surface-variant rounded-xl border border-outline-variant/60 bg-surface-container/40 px-3 py-2">
+            {isRtl
+              ? 'رابط Magnet يُحفظ محلياً فقط بدون جلب قائمة الملفات أو الأقران؛ يتطلب التنزيل الفعلي عميل تورنت أصلياً.'
+              : 'Magnet link is saved locally without fetching peers or file lists. Real P2P downloading requires a native torrent client.'}
+          </p>
+        )}
       </div>
     </Modal>
   );
@@ -256,13 +314,13 @@ export function TorrentsView() {
               <div className="rounded-2xl border border-outline-variant/60 bg-surface-card px-4 py-1 divide-y divide-outline-variant/50 text-xs">
                 <SwitchRow title={s.torrentSequential} checked={selected.sequential} onChange={(v) => setTorrentSequential(selected.id, v)} />
                 {[
-                  ['Info Hash v1', selected.metadata.infoHashV1 ?? '—'],
+                  [isRtl ? 'بصمة Info Hash v1' : 'Info Hash v1', selected.metadata.infoHashV1 ?? '—'],
                   [s.detailsSize, formatItemBytes(selected.totalWanted, listPrefs.sizeUnits, arabicDigits)],
                   [s.torrentPeers, `${selected.peers} / ${selected.seeds} ${s.torrentSeeds}`],
                   [s.torrentRatio, selected.ratio.toFixed(2)],
-                  ['Piece length', formatItemBytes(selected.metadata.pieceLength, listPrefs.sizeUnits, arabicDigits)],
-                  ['Pieces', String(selected.metadata.pieceCount)],
-                  ['Comment', selected.metadata.comment ?? '—'],
+                  [isRtl ? 'حجم القطعة' : 'Piece length', formatItemBytes(selected.metadata.pieceLength, listPrefs.sizeUnits, arabicDigits)],
+                  [isRtl ? 'عدد القطع' : 'Pieces', String(selected.metadata.pieceCount)],
+                  [isRtl ? 'التعليق' : 'Comment', selected.metadata.comment ?? '—'],
                 ].map(([k, v]) => (
                   <div key={k} className="flex items-center justify-between gap-3 py-2.5">
                     <span className="text-on-surface-variant">{k}</span>
@@ -286,10 +344,10 @@ export function TorrentsView() {
                         onChange={(e) => setTorrentFilePriority(selected.id, f.index, e.target.value as FilePriority)}
                         className="rounded-lg border border-outline-variant bg-surface-container px-2 py-1 text-[11px] shrink-0"
                       >
-                        <option value={FilePriority.SKIP}>Skip</option>
-                        <option value={FilePriority.LOW}>Low</option>
-                        <option value={FilePriority.NORMAL}>Normal</option>
-                        <option value={FilePriority.HIGH}>High</option>
+                        <option value={FilePriority.SKIP}>{isRtl ? 'تخطي' : 'Skip'}</option>
+                        <option value={FilePriority.LOW}>{isRtl ? 'منخفضة' : 'Low'}</option>
+                        <option value={FilePriority.NORMAL}>{isRtl ? 'عادية' : 'Normal'}</option>
+                        <option value={FilePriority.HIGH}>{isRtl ? 'عالية' : 'High'}</option>
                       </select>
                     </div>
                     <SegmentMiniBar segments={[]} fraction={frac} tone={f.priority === FilePriority.SKIP ? 'muted' : frac >= 1 ? 'success' : 'primary'} />
@@ -307,12 +365,12 @@ export function TorrentsView() {
               <table className="w-full text-xs text-start">
                 <thead className="border-b border-outline-variant/60 bg-surface-container/50 text-on-surface-variant">
                   <tr>
-                    <th className="px-3 py-2 text-start font-medium">Address</th>
-                    <th className="px-3 py-2 text-start font-medium">Client</th>
-                    <th className="px-3 py-2 text-start font-medium">Down</th>
-                    <th className="px-3 py-2 text-start font-medium">Up</th>
-                    <th className="px-3 py-2 text-start font-medium">Prog</th>
-                    <th className="px-3 py-2 text-start font-medium">Proto</th>
+                    <th className="px-3 py-2 text-start font-medium">{isRtl ? 'العنوان' : 'Address'}</th>
+                    <th className="px-3 py-2 text-start font-medium">{isRtl ? 'العميل' : 'Client'}</th>
+                    <th className="px-3 py-2 text-start font-medium">{isRtl ? 'تنزيل' : 'Down'}</th>
+                    <th className="px-3 py-2 text-start font-medium">{isRtl ? 'رفع' : 'Up'}</th>
+                    <th className="px-3 py-2 text-start font-medium">{isRtl ? 'التقدم' : 'Prog'}</th>
+                    <th className="px-3 py-2 text-start font-medium">{isRtl ? 'البروتوكول' : 'Proto'}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-outline-variant/40 tabular-nums">
@@ -337,7 +395,7 @@ export function TorrentsView() {
                 <div key={tr.url} className="rounded-xl border border-outline-variant/60 bg-surface-card p-3 space-y-1">
                   <div dir="ltr" className="text-xs font-mono break-all">{tr.url}</div>
                   <div className="flex items-center justify-between text-[11px] text-on-surface-variant">
-                    <span>Tier {tr.tier} · {tr.working ? 'Working' : 'Idle'}</span>
+                    <span>{isRtl ? `المستوى ${tr.tier}` : `Tier ${tr.tier}`} · {tr.working ? (isRtl ? 'يعمل' : 'Working') : (isRtl ? 'خامل' : 'Idle')}</span>
                     <span>{tr.message ?? '—'}</span>
                   </div>
                 </div>
@@ -359,7 +417,9 @@ export function TorrentsView() {
                 ))}
               </div>
               <div className="text-xs text-on-surface-variant tabular-nums">
-                Availability: {selected.availability.toFixed(1)} · Pieces: {selected.metadata.pieceCount}
+                {isRtl
+                  ? `التوفر: ${selected.availability.toFixed(1)} · عدد القطع: ${selected.metadata.pieceCount}`
+                  : `Availability: ${selected.availability.toFixed(1)} · Pieces: ${selected.metadata.pieceCount}`}
               </div>
             </div>
           )}
@@ -397,6 +457,12 @@ export function TorrentsView() {
           </button>
         </div>
       </header>
+
+      <div className="border-b border-outline-variant/60 bg-warning-container/35 px-4 py-1.5 text-xs text-on-surface-variant shrink-0">
+        {isRtl
+          ? 'تحليل ملفات .torrent وحفظ روابط Magnet حقيقي ومحلي. تنزيل P2P الفعلي (DHT/Trackers/Peers) يتطلب عميل تورنت أصلياً.'
+          : 'Real local .torrent parsing and magnet inspection. Live P2P downloading (DHT/Trackers/Peers) requires a native torrent client.'}
+      </div>
 
       <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-2.5 pb-24 md:pb-8 max-w-4xl">
         {torrents.length === 0 ? (
@@ -494,7 +560,7 @@ export function TorrentsView() {
                 onClick={() => {
                   const target = parsedTorrent;
                   setParsedTorrent(null);
-                  openTorrentAdd({ fileName: target.fileName, magnet: target.magnetUri });
+                  openTorrentAdd({ fileName: target.fileName, magnet: target.magnetUri, metadata: target.metadata });
                 }}
                 className="rounded-xl bg-primary px-4 py-2 text-xs font-medium text-on-primary cursor-pointer"
               >

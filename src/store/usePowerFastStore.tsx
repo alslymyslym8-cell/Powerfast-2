@@ -25,6 +25,7 @@ import {
   StreamJobState,
   StreamProtocol,
   TorrentItem,
+  TorrentMetadata,
   TorrentSettings,
   TorrentState,
   WatchDiffEntry,
@@ -48,6 +49,7 @@ import {
   segmentsFor,
 } from '../data/seedData';
 import { extractFileNameFromUrl, guessMimeType, isHttpUrl, makeUniqueName } from '../logic/format';
+import { md5Hex } from '../logic/md5';
 import { ACTIVE_STATES, moveTargetIndex, PAUSABLE_STATES, parseLinkLines } from '../logic/listLogic';
 import {
   clearSelectedFolder,
@@ -58,9 +60,33 @@ import {
   subscribeSaveFolder,
 } from '../logic/saveTarget';
 import { fmt, Lang, STRINGS, Strings } from '../i18n/strings';
+import {
+  idbDelete,
+  idbGet,
+  idbGetAll,
+  idbPut,
+  listVerifiedHashes,
+  PartialDownloadMeta,
+  removeVerifiedHash,
+  saveVerifiedHashEntry,
+  STORES,
+  VerifiedHashEntry,
+} from '../logic/storageDb';
+import {
+  cleanupStreamSegments,
+  deletePersistentPartial,
+  isOpfsSupported,
+  openPersistentWriter,
+  readPersistentPartialSize,
+  readStreamSegmentChunk,
+  saveDirectWithWritablePicker,
+  storeCompletedPreviewFile,
+  writeStreamSegmentChunk,
+} from '../logic/diskStream';
+import { BUILTIN_TRACKER_HOSTS } from '../logic/trackerHosts';
 
 export type AppRoute = 'downloads' | 'torrents' | 'browser' | 'settings';
-export type SettingsSection = 'general' | 'appearance' | 'network' | 'browser' | 'torrent' | 'data';
+export type SettingsSection = 'general' | 'appearance' | 'network' | 'browser' | 'companion' | 'torrent' | 'data';
 
 export interface ToastMessage {
   id: number;
@@ -72,6 +98,7 @@ export interface ToastMessage {
 export interface TorrentAddInput {
   magnet?: string;
   fileName?: string;
+  metadata?: TorrentMetadata;
 }
 
 interface PersistedState {
@@ -96,8 +123,9 @@ interface PersistedState {
 }
 
 const STORAGE_KEY = 'powerfast_downloader_state_v1';
+const IDB_STATE_KEY = 'app_state_v1';
+const STORAGE_WARN_BYTES = 25 * 1024 * 1024;
 const MB = 1024 * 1024;
-const FREE_SPACE_BYTES = 24_800 * MB;
 
 function loadState(): PersistedState {
   try {
@@ -108,7 +136,7 @@ function loadState(): PersistedState {
         return {
           version: 1,
           downloads: parsed.downloads,
-          nextId: typeof parsed.nextId === 'number' ? parsed.nextId : Math.max(20, ...parsed.downloads.map((d) => d.id + 1)),
+          nextId: typeof parsed.nextId === 'number' ? parsed.nextId : Math.max(1, ...parsed.downloads.map((d) => d.id + 1)),
           settings: { ...DEFAULT_SETTINGS, ...(parsed.settings ?? {}) },
           engineOptions: { ...DEFAULT_ENGINE_OPTIONS, ...(parsed.engineOptions ?? {}) },
           listPrefs: {
@@ -116,14 +144,18 @@ function loadState(): PersistedState {
             ...(parsed.listPrefs ?? {}),
             query: { ...DEFAULT_LIST_PREFS.query, ...(parsed.listPrefs?.query ?? {}) },
           },
-          torrents: Array.isArray(parsed.torrents) ? parsed.torrents : createInitialTorrents(),
+          torrents: Array.isArray(parsed.torrents) ? parsed.torrents : [],
           torrentSettings: { ...DEFAULT_TORRENT_SETTINGS, ...(parsed.torrentSettings ?? {}) },
-          streams: Array.isArray(parsed.streams) ? parsed.streams : createInitialStreams(),
-          bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : INITIAL_BOOKMARKS,
-          history: Array.isArray(parsed.history) ? parsed.history : INITIAL_HISTORY,
+          streams: Array.isArray(parsed.streams) ? parsed.streams : [],
+          bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
+          history: Array.isArray(parsed.history) ? parsed.history : [],
           adblockSources: Array.isArray(parsed.adblockSources) ? parsed.adblockSources : INITIAL_ADBLOCK_SOURCES,
-          sitePermissions: Array.isArray(parsed.sitePermissions) ? parsed.sitePermissions : INITIAL_SITE_PERMISSIONS,
-          browserSettings: { ...DEFAULT_BROWSER_SETTINGS, ...(parsed.browserSettings ?? {}) },
+          sitePermissions: Array.isArray(parsed.sitePermissions) ? parsed.sitePermissions : [],
+          browserSettings: {
+            ...DEFAULT_BROWSER_SETTINGS,
+            ...(parsed.browserSettings ?? {}),
+            blockedHosts: Array.isArray(parsed.browserSettings?.blockedHosts) ? parsed.browserSettings.blockedHosts : [],
+          },
           pageWatches: Array.isArray(parsed.pageWatches) ? parsed.pageWatches : [],
           xraySnapshots: parsed.xraySnapshots && typeof parsed.xraySnapshots === 'object' ? parsed.xraySnapshots : {},
           trashedDownloads: Array.isArray(parsed.trashedDownloads) ? parsed.trashedDownloads : [],
@@ -134,20 +166,21 @@ function loadState(): PersistedState {
   } catch {
     // ignore corrupt storage
   }
+  // Clean real workspace on first launch (users can explicitly load the optional sample playground)
   return {
     version: 1,
-    downloads: createInitialDownloads(),
-    nextId: 20,
+    downloads: [],
+    nextId: 1,
     settings: DEFAULT_SETTINGS,
     engineOptions: DEFAULT_ENGINE_OPTIONS,
     listPrefs: DEFAULT_LIST_PREFS,
-    torrents: createInitialTorrents(),
+    torrents: [],
     torrentSettings: DEFAULT_TORRENT_SETTINGS,
-    streams: createInitialStreams(),
-    bookmarks: INITIAL_BOOKMARKS,
-    history: INITIAL_HISTORY,
+    streams: [],
+    bookmarks: [],
+    history: [],
     adblockSources: INITIAL_ADBLOCK_SOURCES,
-    sitePermissions: INITIAL_SITE_PERMISSIONS,
+    sitePermissions: [],
     browserSettings: DEFAULT_BROWSER_SETTINGS,
     pageWatches: [],
     xraySnapshots: {},
@@ -168,59 +201,64 @@ function triggerDownloadBlob(filename: string, content: string, mime: string) {
   URL.revokeObjectURL(url);
 }
 
-function buildDemoTorrent(name: string, hash: string, sequential: boolean): TorrentItem {
-  const files = [
-    { index: 0, path: `${name}/${name}.iso`, size: 1_850 * MB, priority: FilePriority.NORMAL, doneBytes: 0 },
-    { index: 1, path: `${name}/README.txt`, size: 12_400, priority: FilePriority.NORMAL, doneBytes: 0 },
-    { index: 2, path: `${name}/SHA256SUMS`, size: 1_800, priority: FilePriority.HIGH, doneBytes: 0 },
-  ];
-  const total = files.reduce((a, f) => a + f.size, 0);
+function buildLocalTorrentItem(
+  name: string,
+  hash: string,
+  sequential: boolean,
+  metadata?: TorrentMetadata,
+  trackers?: string[],
+): TorrentItem {
+  const realFiles = metadata?.files ?? [];
+  const total = metadata?.totalSize ?? realFiles.reduce((a, f) => a + f.size, 0);
+  const trackerList = metadata?.trackers?.length ? metadata.trackers : trackers ?? [];
   return {
-    id: hash,
+    id: hash || `torrent-${Date.now()}`,
     name,
-    state: TorrentState.DOWNLOADING,
+    state: TorrentState.PAUSED,
     progress: 0,
     totalWanted: total,
     doneBytes: 0,
-    downloadRate: 1_900_000,
-    uploadRate: 120_000,
+    downloadRate: 0,
+    uploadRate: 0,
     uploadedBytes: 0,
     downloadedBytes: 0,
     ratio: 0,
     seedingSeconds: 0,
-    peers: 11,
-    seeds: 23,
-    etaSeconds: Math.round(total / 1_900_000),
+    peers: 0,
+    seeds: 0,
+    etaSeconds: null,
     sequential,
-    errorDetail: null,
-    destinationLabel: 'Download/PowerFast/Torrents',
+    errorDetail: 'Metadata saved locally. Live P2P swarming requires a native torrent client.',
+    destinationLabel: 'Native torrent client required',
     addedAtMillis: Date.now(),
     completedAtMillis: null,
     downloadLimit: null,
     uploadLimit: null,
     queuePosition: 1,
-    hasMetadata: true,
-    availability: 6.2,
-    files,
-    peerList: [
-      { address: '198.51.100.77:51413', client: 'qBittorrent 5.0.2', downloadRate: 1_100_000, uploadRate: 60_000, progress: 1, transport: 'UTP', encrypted: true },
-      { address: '203.0.113.45:6881', client: 'Transmission 4.0.6', downloadRate: 800_000, uploadRate: 60_000, progress: 0.91, transport: 'TCP', encrypted: true },
-    ],
-    trackers: [
-      { url: 'udp://tracker.opentrackr.org:1337/announce', tier: 0, working: true, updating: false, fails: 0, message: 'OK (seeds: 23)' },
-    ],
-    pieces: Array.from({ length: 64 }, () => 0),
-    metadata: {
-      infoHashV1: hash,
+    hasMetadata: Boolean(metadata),
+    availability: 0,
+    files: realFiles,
+    peerList: [],
+    trackers: trackerList.map((url, idx) => ({
+      url,
+      tier: idx,
+      working: false,
+      updating: false,
+      fails: 0,
+      message: 'Saved locally (P2P requires native client)',
+    })),
+    pieces: Array.from({ length: Math.min(64, Math.max(0, metadata?.pieceCount ?? 0)) }, () => 0),
+    metadata: metadata ?? {
+      infoHashV1: hash || null,
       infoHashV2: null,
       name,
-      totalSize: total,
-      pieceLength: 1_048_576,
-      pieceCount: Math.ceil(total / 1_048_576),
-      files,
-      trackers: ['udp://tracker.opentrackr.org:1337/announce'],
+      totalSize: 0,
+      pieceLength: 0,
+      pieceCount: 0,
+      files: [],
+      trackers: trackerList,
       webSeeds: [],
-      comment: 'Simulated torrent session',
+      comment: 'Magnet link saved locally (no P2P sockets in browser)',
       createdBy: 'PowerFast Web',
       creationDateSeconds: Math.floor(Date.now() / 1000),
       isPrivate: false,
@@ -234,7 +272,7 @@ export interface PowerFastContextValue {
   isRtl: boolean;
   isDark: boolean;
   arabicDigits: boolean;
-  freeSpaceBytes: number;
+  freeSpaceBytes: number | null;
   downloads: DownloadItem[];
   settings: Settings;
   engineOptions: EngineOptions;
@@ -248,6 +286,8 @@ export interface PowerFastContextValue {
   sitePermissions: SitePermission[];
   browserSettings: BrowserSettings;
   speedHistory: number[];
+  storageUsageBytes: number;
+  storageWarning: boolean;
   // UI navigation & overlays
   activeRoute: AppRoute;
   setActiveRoute: (r: AppRoute) => void;
@@ -328,8 +368,10 @@ export interface PowerFastContextValue {
   exportLinks: () => void;
   exportDiagnostics: () => void;
   resetDemoData: () => void;
+  loadSamplePlayground: () => void;
+  clearWorkspaceData: () => void;
   // Torrents API
-  addTorrent: (opts: { name: string; hash: string; sequential: boolean; filePriorities?: FilePriority[] }) => void;
+  addTorrent: (opts: { name: string; hash: string; sequential: boolean; filePriorities?: FilePriority[]; metadata?: TorrentMetadata; trackers?: string[] }) => void;
   pauseTorrent: (id: string) => void;
   resumeTorrent: (id: string) => void;
   recheckTorrent: (id: string) => void;
@@ -357,7 +399,33 @@ export interface PowerFastContextValue {
   updateSitePermission: (site: string, patch: Partial<SitePermission>) => void;
   deleteSitePermission: (site: string) => void;
   updateBrowserSettings: (patch: Partial<BrowserSettings>) => void;
+  toggleBlockedHost: (host: string) => boolean;
+  enableBuiltinTrackers: () => number;
+  recordBlockedForUrl: (url: string, count: number) => void;
   incrementBlocked: (count?: number) => void;
+  // Disk persistence, preview, hash catalog, Session Auth Vault, Share Bridge
+  persistedStorageBackend: 'opfs' | 'idb';
+  verifiedHashes: VerifiedHashEntry[];
+  removeVerifiedHashEntry: (hexKey: string) => void;
+  previewDownloadId: number | null;
+  openPreview: (downloadId: number) => void;
+  closePreview: () => void;
+  startRealDownloadToDisk: (id: number) => Promise<void>;
+  authVaultOpen: boolean;
+  openAuthVault: () => void;
+  closeAuthVault: () => void;
+  vaultToken: string | null;
+  vaultHosts: Array<{ host: string; headerNames: string[]; expiresAt: number }>;
+  addVaultHost: (host: string, headers: Record<string, string>) => Promise<{ ok: boolean; error?: string }>;
+  removeVaultHost: (host: string) => Promise<void>;
+  clearVault: () => Promise<void>;
+  bridgeToken: string | null;
+  bridgeEnabled: boolean;
+  bridgePendingCount: number;
+  setBridgeEnabled: (enabled: boolean) => void;
+  refreshBridgeToken: () => Promise<void>;
+  rotateBridgeToken: () => Promise<void>;
+  pollBridgeNow: () => Promise<number>;
 }
 
 const PowerFastContext = createContext<PowerFastContextValue | null>(null);
@@ -384,6 +452,26 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
   const [saveFolderName, setSaveFolderName] = useState<string | null>(() => getSelectedFolderName());
   const folderPickerSupported = useMemo(() => isFolderPickerSupported(), []);
   const [speedHistory, setSpeedHistory] = useState<number[]>(() => Array(60).fill(0));
+  const [storageUsageBytes, setStorageUsageBytes] = useState(0);
+  const [storageWarning, setStorageWarning] = useState(false);
+  const [freeSpaceBytes, setFreeSpaceBytes] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.storage?.estimate) return;
+    let active = true;
+    navigator.storage
+      .estimate()
+      .then((est) => {
+        if (!active) return;
+        if (typeof est.quota === 'number' && typeof est.usage === 'number') {
+          setFreeSpaceBytes(Math.max(0, est.quota - est.usage));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [storageUsageBytes]);
 
   // UI state
   const [activeRoute, setActiveRoute] = useState<AppRoute>('downloads');
@@ -401,6 +489,19 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const toastIdRef = useRef(1);
+  const [idbHydrated, setIdbHydrated] = useState(false);
+  const [persistedStorageBackend] = useState<'opfs' | 'idb'>(() => (isOpfsSupported() ? 'opfs' : 'idb'));
+  const [verifiedHashes, setVerifiedHashes] = useState<VerifiedHashEntry[]>([]);
+  const [previewDownloadId, setPreviewDownloadId] = useState<number | null>(null);
+  const [authVaultOpen, setAuthVaultOpen] = useState(false);
+  // Session Auth Vault token & metadata live strictly in React memory (never persisted to localStorage)
+  const [vaultToken, setVaultToken] = useState<string | null>(null);
+  const [vaultHosts, setVaultHosts] = useState<Array<{ host: string; headerNames: string[]; expiresAt: number }>>([]);
+  const vaultTokenRef = useRef<string | null>(null);
+  vaultTokenRef.current = vaultToken;
+  const [bridgeToken, setBridgeToken] = useState<string | null>(null);
+  const [bridgeEnabled, setBridgeEnabled] = useState(false);
+  const [bridgePendingCount, setBridgePendingCount] = useState(0);
 
   const [systemDark, setSystemDark] = useState<boolean>(() =>
     typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)').matches : false,
@@ -459,43 +560,139 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
     [showToast, s.linkCopied],
   );
 
-  // Persist to localStorage (debounced)
+  // Hydrate persisted state from IndexedDB (migrating once from legacy localStorage blob) + partial downloads & hash catalog
   useEffect(() => {
-    const t = window.setTimeout(() => {
+    let active = true;
+    (async () => {
       try {
-        const snapshot: PersistedState = {
-          version: 1,
-          downloads,
-          nextId: nextIdRef.current,
-          settings,
-          engineOptions,
-          listPrefs,
-          torrents,
-          torrentSettings,
-          streams,
-          bookmarks,
-          history,
-          adblockSources,
-          sitePermissions,
-          browserSettings,
-          pageWatches,
-          xraySnapshots,
-          trashedDownloads,
-          trashedHistory,
-        };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
-      } catch {
-        // ignore quota errors
+        const stored = await idbGet<PersistedState>(STORES.STATE, IDB_STATE_KEY);
+        if (active && stored && stored.version === 1 && Array.isArray(stored.downloads)) {
+          setDownloads(stored.downloads);
+          nextIdRef.current =
+            typeof stored.nextId === 'number'
+              ? stored.nextId
+              : Math.max(1, ...stored.downloads.map((d) => d.id + 1));
+          setSettings({ ...DEFAULT_SETTINGS, ...(stored.settings ?? {}) });
+          setEngineOptions({ ...DEFAULT_ENGINE_OPTIONS, ...(stored.engineOptions ?? {}) });
+          setListPrefs({
+            ...DEFAULT_LIST_PREFS,
+            ...(stored.listPrefs ?? {}),
+            query: { ...DEFAULT_LIST_PREFS.query, ...(stored.listPrefs?.query ?? {}) },
+          });
+          if (Array.isArray(stored.torrents)) setTorrents(stored.torrents);
+          if (stored.torrentSettings) setTorrentSettings({ ...DEFAULT_TORRENT_SETTINGS, ...stored.torrentSettings });
+          if (Array.isArray(stored.streams)) setStreams(stored.streams);
+          if (Array.isArray(stored.bookmarks)) setBookmarks(stored.bookmarks);
+          if (Array.isArray(stored.history)) setHistory(stored.history);
+          if (Array.isArray(stored.adblockSources) && stored.adblockSources.length > 0) {
+            setAdblockSources(stored.adblockSources);
+          }
+          if (Array.isArray(stored.sitePermissions)) setSitePermissions(stored.sitePermissions);
+          if (stored.browserSettings) setBrowserSettings({ ...DEFAULT_BROWSER_SETTINGS, ...stored.browserSettings });
+          if (Array.isArray(stored.pageWatches)) setPageWatches(stored.pageWatches);
+          if (stored.xraySnapshots && typeof stored.xraySnapshots === 'object') setXraySnapshots(stored.xraySnapshots);
+          if (Array.isArray(stored.trashedDownloads)) setTrashedDownloads(stored.trashedDownloads);
+          if (Array.isArray(stored.trashedHistory)) setTrashedHistory(stored.trashedHistory);
+        }
+
+        // Hydrate persisted partial downloads across reloads
+        const partialRows = await idbGetAll<PartialDownloadMeta>(STORES.PARTIALS);
+        if (active && partialRows.length > 0) {
+          const sizesById = new Map<number, { bytes: number; kind: 'opfs' | 'idb' }>();
+          for (const row of partialRows) {
+            const meta = row.value;
+            const realSize = await readPersistentPartialSize(meta);
+            if (realSize > 0) {
+              partialMetaRef.current.set(meta.id, { ...meta, receivedBytes: realSize });
+              sizesById.set(meta.id, { bytes: realSize, kind: meta.storageKind });
+            } else {
+              await deletePersistentPartial(meta);
+            }
+          }
+          if (sizesById.size > 0) {
+            setDownloads((prev) =>
+              prev.map((d) => {
+                const hit = sizesById.get(d.id);
+                if (!hit) return d;
+                const nextState =
+                  d.state === DownloadState.RUNNING ? DownloadState.PAUSED : d.state;
+                return {
+                  ...d,
+                  state: nextState,
+                  downloadedBytes: Math.max(d.downloadedBytes, hit.bytes),
+                  persistedPartialBytes: hit.bytes,
+                  persistedStorageKind: hit.kind,
+                  bytesPerSecond: 0,
+                  etaSeconds: null,
+                };
+              }),
+            );
+          }
+        }
+
+        // Hydrate verified hash catalog
+        const hashes = await listVerifiedHashes();
+        if (active) setVerifiedHashes(hashes);
+
+        // One-time cleanup of legacy 5 MB localStorage blob after IndexedDB is confirmed
+        if (active) {
+          try {
+            if (localStorage.getItem(STORAGE_KEY)) {
+              localStorage.removeItem(STORAGE_KEY);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } finally {
+        if (active) setIdbHydrated(true);
       }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Persist app state to IndexedDB (debounced) — removes the 5 MB localStorage ceiling
+  useEffect(() => {
+    if (!idbHydrated) return;
+    const t = window.setTimeout(() => {
+      const snapshot: PersistedState = {
+        version: 1,
+        downloads,
+        nextId: nextIdRef.current,
+        settings,
+        engineOptions,
+        listPrefs,
+        torrents,
+        torrentSettings,
+        streams,
+        bookmarks,
+        history,
+        adblockSources,
+        sitePermissions,
+        browserSettings,
+        pageWatches,
+        xraySnapshots,
+        trashedDownloads,
+        trashedHistory,
+      };
+      const serialized = JSON.stringify(snapshot);
+      const bytes = new Blob([serialized]).size;
+      setStorageUsageBytes(bytes);
+      setStorageWarning(bytes >= STORAGE_WARN_BYTES);
+      void idbPut(STORES.STATE, IDB_STATE_KEY, snapshot);
     }, 350);
     return () => window.clearTimeout(t);
-  }, [downloads, settings, engineOptions, listPrefs, torrents, torrentSettings, streams, bookmarks, history, adblockSources, sitePermissions, browserSettings, pageWatches, xraySnapshots, trashedDownloads, trashedHistory]);
+  }, [idbHydrated, downloads, settings, engineOptions, listPrefs, torrents, torrentSettings, streams, bookmarks, history, adblockSources, sitePermissions, browserSettings, pageWatches, xraySnapshots, trashedDownloads, trashedHistory]);
 
   useEffect(() => subscribeSaveFolder((name) => setSaveFolderName(name)), []);
 
-  // Refs for latest settings in simulation loop
+  // Refs for latest settings in queue scheduler / retry loop
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const engineOptionsRef = useRef(engineOptions);
+  engineOptionsRef.current = engineOptions;
   const sRef = useRef(s);
   sRef.current = s;
   const showToastRef = useRef(showToast);
@@ -509,6 +706,11 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
 
   const realControllersRef = useRef<Map<number, AbortController>>(new Map());
   const streamControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const retryTimersRef = useRef<Map<number, number>>(new Map());
+  // Persistent partial download metadata backed by OPFS/IndexedDB chunks (survives tab reloads!)
+  const partialMetaRef = useRef<Map<number, PartialDownloadMeta>>(new Map());
+  // Deduplicated URL -> blocked count so rescanning the same page never inflates blockedTotal
+  const blockedByPageRef = useRef<Map<string, number>>(new Map());
 
   const isFixtureUrl = (url: string) => {
     try {
@@ -533,20 +735,104 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
       .join('');
   };
 
-  const abortRealDownload = useCallback((id: number) => {
+  const abortRealDownload = useCallback((id: number, clearPartial = false) => {
+    const rt = retryTimersRef.current.get(id);
+    if (rt != null) {
+      window.clearTimeout(rt);
+      retryTimersRef.current.delete(id);
+    }
     const ctrl = realControllersRef.current.get(id);
     if (ctrl) {
       ctrl.abort();
       realControllersRef.current.delete(id);
     }
+    if (clearPartial) {
+      const existing = partialMetaRef.current.get(id);
+      partialMetaRef.current.delete(id);
+      if (existing) {
+        void deletePersistentPartial(existing);
+      } else {
+        void idbDelete(STORES.PARTIALS, String(id));
+      }
+    }
   }, []);
 
-  const startRealDownload = useCallback(async (item: DownloadItem) => {
+  const verifyChecksumAndRecord = useCallback(
+    async (item: DownloadItem, blob: Blob, received: number): Promise<{ ok: boolean; verified: boolean | null; detail?: string }> => {
+      if (!item.checksum) return { ok: true, verified: null };
+      const raw = item.checksum.trim();
+      const lower = raw.toLowerCase();
+      let algoLabel: 'md5' | 'sha1' | 'sha256' | 'sha512' | '' = '';
+      let algoKind: 'MD5' | 'SHA-1' | 'SHA-256' | 'SHA-512' | null = null;
+      let expected = lower;
+
+      if (lower.startsWith('md5:')) {
+        algoLabel = 'md5';
+        algoKind = 'MD5';
+        expected = lower.slice(4).trim();
+      } else if (lower.startsWith('sha1:')) {
+        algoLabel = 'sha1';
+        algoKind = 'SHA-1';
+        expected = lower.slice(5).trim();
+      } else if (lower.startsWith('sha256:')) {
+        algoLabel = 'sha256';
+        algoKind = 'SHA-256';
+        expected = lower.slice(7).trim();
+      } else if (lower.startsWith('sha512:')) {
+        algoLabel = 'sha512';
+        algoKind = 'SHA-512';
+        expected = lower.slice(7).trim();
+      } else if (/^[0-9a-f]{32}$/.test(lower)) {
+        algoLabel = 'md5';
+        algoKind = 'MD5';
+      } else if (/^[0-9a-f]{40}$/.test(lower)) {
+        algoLabel = 'sha1';
+        algoKind = 'SHA-1';
+      } else if (/^[0-9a-f]{64}$/.test(lower)) {
+        algoLabel = 'sha256';
+        algoKind = 'SHA-256';
+      } else if (/^[0-9a-f]{128}$/.test(lower)) {
+        algoLabel = 'sha512';
+        algoKind = 'SHA-512';
+      }
+
+      if (!algoKind || !algoLabel || !/^[0-9a-f]+$/.test(expected)) return { ok: true, verified: null };
+      const buf = await blob.arrayBuffer();
+      const actual = algoKind === 'MD5' ? md5Hex(buf) : await computeDigestHex(algoKind, buf);
+      if (actual !== expected) {
+        return { ok: false, verified: false, detail: `expected ${algoLabel}:${expected}\nactual   ${algoLabel}:${actual}` };
+      }
+
+      const entry: VerifiedHashEntry = {
+        key: `${algoLabel}:${actual}`,
+        algo: algoLabel,
+        hex: actual,
+        fileName: item.fileName,
+        url: item.url,
+        sizeBytes: received,
+        verifiedAt: Date.now(),
+      };
+      await saveVerifiedHashEntry(entry);
+      setVerifiedHashes((prev) => [entry, ...prev.filter((h) => h.key !== entry.key)]);
+      return { ok: true, verified: true };
+    },
+    [],
+  );
+
+  const startRealDownload = useCallback(async (item: DownloadItem, directWritable?: FileSystemWritableFileStream | null) => {
     if (realControllersRef.current.has(item.id)) return;
     const ctrl = new AbortController();
     realControllersRef.current.set(item.id, ctrl);
 
+    const existingMeta = directWritable ? undefined : partialMetaRef.current.get(item.id);
+    const canTryResume = Boolean(existingMeta && existingMeta.receivedBytes > 0 && existingMeta.resumable);
+    const resumeOffset = canTryResume ? existingMeta!.receivedBytes : 0;
+
     const startedAt = Date.now();
+    let sessionBytes = 0;
+    let writer: Awaited<ReturnType<typeof openPersistentWriter>> | null = null;
+    let lastMetaFlush = 0;
+
     setDownloads((prev) =>
       prev.map((d) =>
         d.id === item.id
@@ -556,16 +842,65 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
               startedAtMillis: d.startedAtMillis ?? startedAt,
               failure: null,
               failureDetail: null,
-              downloadedBytes: 0,
+              downloadedBytes: resumeOffset,
               bytesPerSecond: 0,
             }
           : d,
       ),
     );
 
+    const scheduleRetryIfAllowed = (reason: string, statusCode?: number) => {
+      const cfg = settingsRef.current;
+      const maxRetries = engineOptionsRef.current.maxRetries < 0 ? 3 : Math.min(8, engineOptionsRef.current.maxRetries);
+      const transient = !statusCode || statusCode === 429 || statusCode === 500 || statusCode === 502 || statusCode === 503 || statusCode === 504;
+      const attempt = (item.retryAttempts ?? 0) + 1;
+      if (cfg.autoRetry && transient && attempt <= maxRetries) {
+        const delayMs = Math.min(15_000, 1200 * Math.pow(2, attempt - 1));
+        setDownloads((prev) =>
+          prev.map((d) =>
+            d.id === item.id
+              ? {
+                  ...d,
+                  state: DownloadState.RETRYING,
+                  failureDetail: `${reason} — retry ${attempt}/${maxRetries} in ${Math.round(delayMs / 1000)}s`,
+                  retryAttempts: attempt,
+                  bytesPerSecond: 0,
+                  etaSeconds: null,
+                }
+              : d,
+          ),
+        );
+        const timer = window.setTimeout(() => {
+          retryTimersRef.current.delete(item.id);
+          setDownloads((prev) =>
+            prev.map((d) =>
+              d.id === item.id && d.state === DownloadState.RETRYING ? { ...d, state: DownloadState.QUEUED } : d,
+            ),
+          );
+        }, delayMs);
+        retryTimersRef.current.set(item.id, timer);
+        return true;
+      }
+      return false;
+    };
+
     try {
       const qs = new URLSearchParams({ url: item.url, filename: item.fileName });
-      const res = await fetch(`/api/download?${qs.toString()}`, { signal: ctrl.signal });
+      const fetchHeaders: Record<string, string> = {};
+      if (vaultTokenRef.current) {
+        fetchHeaders['X-Vault-Token'] = vaultTokenRef.current;
+      }
+      if (canTryResume && resumeOffset > 0) {
+        fetchHeaders.Range = `bytes=${resumeOffset}-`;
+        if (existingMeta?.etag) {
+          fetchHeaders['If-Range'] = existingMeta.etag;
+        }
+      }
+
+      const res = await fetch(`/api/download?${qs.toString()}`, {
+        signal: ctrl.signal,
+        headers: fetchHeaders,
+      });
       if (!res.ok) {
         let msg = `HTTP ${res.status}`;
         try {
@@ -574,6 +909,14 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
         } catch {
           // ignore parse error
         }
+        if (directWritable) {
+          try {
+            await directWritable.abort();
+          } catch {
+            // ignore
+          }
+        }
+        if (scheduleRetryIfAllowed(msg, res.status)) return;
         const kind = res.status === 401 || res.status === 403 ? FailureKind.LINK_EXPIRED : FailureKind.HTTP;
         setDownloads((prev) =>
           prev.map((d) =>
@@ -585,28 +928,101 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      const isPartial206 = res.status === 206 && canTryResume;
+      const contentRange = res.headers.get('content-range') ?? '';
+      const totalFromRange = /\/(\d+)$/.exec(contentRange);
       const lenHeader = res.headers.get('content-length');
-      const totalBytes = lenHeader && /^\d+$/.test(lenHeader) ? Number(lenHeader) : item.totalBytes;
-      const resumable = res.headers.get('x-resumable') === '1' || item.resumable;
+      const totalBytes = totalFromRange
+        ? Number(totalFromRange[1])
+        : lenHeader && /^\d+$/.test(lenHeader)
+          ? (isPartial206 ? resumeOffset + Number(lenHeader) : Number(lenHeader))
+          : item.totalBytes;
+      const resumable = res.headers.get('x-resumable') === '1' || isPartial206;
+      const etag = res.headers.get('etag') || (isPartial206 ? existingMeta?.etag ?? null : null);
+      const storageKey = existingMeta?.storageKey ?? `dl_${item.id}_${Date.now()}`;
+
       const reader = res.body?.getReader();
       if (!reader) throw new Error('Browser streaming body unavailable.');
 
-      const chunks: Uint8Array[] = [];
-      let received = 0;
+      if (!directWritable) {
+        writer = await openPersistentWriter(storageKey, {
+          append: isPartial206,
+          initialBytes: isPartial206 ? resumeOffset : 0,
+          initialChunkCount: isPartial206 ? existingMeta?.chunkCount ?? 0 : 0,
+        });
+      }
+
+      let received = isPartial206 ? resumeOffset : 0;
       let lastReport = 0;
+
+      const persistMeta = async () => {
+        if (!writer) return;
+        const meta: PartialDownloadMeta = {
+          id: item.id,
+          url: item.url,
+          fileName: item.fileName,
+          mimeType: item.mimeType || 'application/octet-stream',
+          receivedBytes: received,
+          totalBytes,
+          etag,
+          resumable,
+          storageKind: writer.kind,
+          storageKey: writer.storageKey,
+          chunkCount: writer.getChunkCount(),
+          updatedAt: Date.now(),
+        };
+        partialMetaRef.current.set(item.id, meta);
+        await idbPut(STORES.PARTIALS, String(item.id), meta);
+      };
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         if (!value) continue;
-        chunks.push(value);
+
+        if (directWritable) {
+          const copy = new Uint8Array(value.byteLength);
+          copy.set(value);
+          await directWritable.write(copy);
+        } else if (writer) {
+          await writer.write(value);
+        }
         received += value.byteLength;
+        sessionBytes += value.byteLength;
 
         const now = Date.now();
+        if (writer && now - lastMetaFlush >= 800) {
+          lastMetaFlush = now;
+          void persistMeta();
+        }
+
+        // Real speed limit enforcement (per-item limit overrides global limit)
+        const limitBps = item.speedLimitBytesPerSecond ?? settingsRef.current.globalSpeedLimitBytesPerSecond;
+        if (limitBps != null && limitBps > 0) {
+          const expectedMs = (sessionBytes / limitBps) * 1000;
+          const actualMs = Date.now() - startedAt;
+          if (expectedMs > actualMs) {
+            const delayMs = Math.min(800, Math.round(expectedMs - actualMs));
+            if (delayMs > 0) {
+              await new Promise<void>((resolve) => {
+                const timer = window.setTimeout(resolve, delayMs);
+                ctrl.signal.addEventListener('abort', () => {
+                  window.clearTimeout(timer);
+                  resolve();
+                }, { once: true });
+              });
+              if (ctrl.signal.aborted) {
+                await persistMeta();
+                throw new DOMException('Aborted', 'AbortError');
+              }
+            }
+          }
+        }
+
         if (now - lastReport >= 160) {
           lastReport = now;
           const elapsedSec = Math.max(0.1, (now - startedAt) / 1000);
-          const rate = Math.round(received / elapsedSec);
+          const rate = Math.round(sessionBytes / elapsedSec);
           const eta = totalBytes != null && rate > 0 ? Math.max(0, Math.floor((totalBytes - received) / rate)) : null;
           setDownloads((prev) =>
             prev.map((d) =>
@@ -616,6 +1032,8 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
                     downloadedBytes: received,
                     totalBytes,
                     resumable,
+                    persistedPartialBytes: writer ? received : undefined,
+                    persistedStorageKind: writer ? writer.kind : undefined,
                     bytesPerSecond: rate,
                     etaSeconds: eta,
                     segments: totalBytes != null ? segmentsFor(totalBytes, 1, false, received) : [],
@@ -626,71 +1044,72 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      const blobParts = chunks.map((chunk) => {
-        const copy = new Uint8Array(chunk.byteLength);
-        copy.set(chunk);
-        return copy;
-      });
-      const blob = new Blob(blobParts, { type: item.mimeType || 'application/octet-stream' });
-
-      // Real Web Crypto checksum verification (auto-switches between SHA-1, SHA-256, and SHA-512)
-      let checksumVerified: boolean | null = null;
-      if (item.checksum) {
-        const raw = item.checksum.trim();
-        const lower = raw.toLowerCase();
-        let algoLabel = '';
-        let subtleAlgo: 'SHA-1' | 'SHA-256' | 'SHA-512' | null = null;
-        let expected = lower;
-
-        if (lower.startsWith('sha1:')) {
-          algoLabel = 'sha1';
-          subtleAlgo = 'SHA-1';
-          expected = lower.slice(5).trim();
-        } else if (lower.startsWith('sha256:')) {
-          algoLabel = 'sha256';
-          subtleAlgo = 'SHA-256';
-          expected = lower.slice(7).trim();
-        } else if (lower.startsWith('sha512:')) {
-          algoLabel = 'sha512';
-          subtleAlgo = 'SHA-512';
-          expected = lower.slice(7).trim();
-        } else if (/^[0-9a-f]{40}$/.test(lower)) {
-          algoLabel = 'sha1';
-          subtleAlgo = 'SHA-1';
-        } else if (/^[0-9a-f]{64}$/.test(lower)) {
-          algoLabel = 'sha256';
-          subtleAlgo = 'SHA-256';
-        } else if (/^[0-9a-f]{128}$/.test(lower)) {
-          algoLabel = 'sha512';
-          subtleAlgo = 'SHA-512';
-        }
-
-        if (subtleAlgo && /^[0-9a-f]+$/.test(expected)) {
-          const buf = await blob.arrayBuffer();
-          const actual = await computeDigestHex(subtleAlgo, buf);
-          if (actual !== expected) {
-            setDownloads((prev) =>
-              prev.map((d) =>
-                d.id === item.id
-                  ? {
-                      ...d,
-                      state: DownloadState.FAILED,
-                      failure: FailureKind.CHECKSUM_MISMATCH,
-                      failureDetail: `expected ${algoLabel}:${expected}\nactual   ${algoLabel}:${actual}`,
-                      checksumVerified: false,
-                      downloadedBytes: received,
-                      totalBytes: received,
-                      bytesPerSecond: 0,
-                      etaSeconds: null,
-                    }
-                  : d,
-              ),
-            );
-            return;
-          }
-          checksumVerified = true;
-        }
+      if (directWritable) {
+        await directWritable.close();
+        const completedAt = Date.now();
+        setDownloads((prev) =>
+          prev.map((d) =>
+            d.id === item.id
+              ? {
+                  ...d,
+                  state: DownloadState.COMPLETED,
+                  downloadedBytes: received,
+                  totalBytes: received,
+                  resumable,
+                  bytesPerSecond: 0,
+                  etaSeconds: 0,
+                  completedAtMillis: completedAt,
+                  retryAttempts: 0,
+                  segments: segmentsFor(received, 1, false, received),
+                }
+              : d,
+          ),
+        );
+        showToastRef.current(fmt(sRef.current.completedToast, item.fileName));
+        return;
       }
+
+      if (!writer) throw new Error('Persistent writer unavailable.');
+      await writer.close();
+      const blob = await writer.readBlob(item.mimeType || 'application/octet-stream');
+
+      const hashCheck = await verifyChecksumAndRecord(item, blob, received);
+      if (!hashCheck.ok) {
+        await writer.cleanup();
+        partialMetaRef.current.delete(item.id);
+        await idbDelete(STORES.PARTIALS, String(item.id));
+        setDownloads((prev) =>
+          prev.map((d) =>
+            d.id === item.id
+              ? {
+                  ...d,
+                  state: DownloadState.FAILED,
+                  failure: FailureKind.CHECKSUM_MISMATCH,
+                  failureDetail: hashCheck.detail ?? 'Checksum mismatch',
+                  checksumVerified: false,
+                  persistedPartialBytes: undefined,
+                  downloadedBytes: received,
+                  totalBytes: received,
+                  bytesPerSecond: 0,
+                  etaSeconds: null,
+                }
+              : d,
+          ),
+        );
+        return;
+      }
+
+      // Persist preview copy (<= 40 MB) in OPFS/IDB for in-app preview modal
+      const savedPreview = await storeCompletedPreviewFile(
+        item.id,
+        item.fileName,
+        item.mimeType || 'application/octet-stream',
+        blob,
+      );
+
+      await writer.cleanup();
+      partialMetaRef.current.delete(item.id);
+      await idbDelete(STORES.PARTIALS, String(item.id));
 
       await triggerBrowserSave(blob, item.fileName);
       const completedAt = Date.now();
@@ -706,7 +1125,10 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
                 bytesPerSecond: 0,
                 etaSeconds: 0,
                 completedAtMillis: completedAt,
-                checksumVerified,
+                checksumVerified: hashCheck.verified,
+                hasStoredPreview: Boolean(savedPreview),
+                persistedPartialBytes: undefined,
+                retryAttempts: 0,
                 segments: segmentsFor(received, 1, false, received),
               }
             : d,
@@ -714,8 +1136,37 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
       );
       showToastRef.current(fmt(sRef.current.completedToast, item.fileName));
     } catch (err) {
+      if (writer) {
+        await writer.abortAndKeep();
+        const latestMeta: PartialDownloadMeta = {
+          id: item.id,
+          url: item.url,
+          fileName: item.fileName,
+          mimeType: item.mimeType || 'application/octet-stream',
+          receivedBytes: writer.getBytesWritten(),
+          totalBytes: item.totalBytes,
+          etag: existingMeta?.etag ?? null,
+          resumable: true,
+          storageKind: writer.kind,
+          storageKey: writer.storageKey,
+          chunkCount: writer.getChunkCount(),
+          updatedAt: Date.now(),
+        };
+        if (latestMeta.receivedBytes > 0) {
+          partialMetaRef.current.set(item.id, latestMeta);
+          await idbPut(STORES.PARTIALS, String(item.id), latestMeta);
+        }
+      }
+      if (directWritable) {
+        try {
+          await directWritable.abort();
+        } catch {
+          // ignore
+        }
+      }
       if (err instanceof DOMException && err.name === 'AbortError') return;
       const msg = err instanceof Error ? err.message : 'Download failed.';
+      if (scheduleRetryIfAllowed(msg)) return;
       setDownloads((prev) =>
         prev.map((d) =>
           d.id === item.id
@@ -728,7 +1179,23 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
         realControllersRef.current.delete(item.id);
       }
     }
-  }, []);
+  }, [verifyChecksumAndRecord]);
+
+  const startRealDownloadToDisk = useCallback(async (id: number) => {
+    const target = downloads.find((d) => d.id === id);
+    if (!target) return;
+    const writable = await saveDirectWithWritablePicker(target.fileName);
+    if (!writable) {
+      showToastRef.current(
+        lang === 'ar'
+          ? 'تم الإلغاء أو أن المتصفح لا يدعم الكتابة المباشرة للقرص.'
+          : 'Cancelled or direct disk streaming is unsupported in this browser.',
+      );
+      return;
+    }
+    abortRealDownload(id, true);
+    await startRealDownload({ ...target, isRealDownload: true }, writable);
+  }, [abortRealDownload, downloads, lang, startRealDownload]);
 
   // 500ms simulation tick replicating FakeDownloadsApi + Torrent + Streams (skips real HTTP downloads)
   useEffect(() => {
@@ -752,16 +1219,38 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
-        // Fill parallel slots
+        // Fill parallel slots while honoring per-host concurrency caps
         let runningCount = next.filter((d) => d.state === DownloadState.RUNNING).length;
+        const hostRunning = new Map<string, number>();
+        for (const d of next) {
+          if (d.state !== DownloadState.RUNNING) continue;
+          try {
+            const h = new URL(d.url).hostname.toLowerCase();
+            hostRunning.set(h, (hostRunning.get(h) ?? 0) + 1);
+          } catch {
+            // ignore
+          }
+        }
         const queued = next
           .filter((d) => d.state === DownloadState.QUEUED)
           .sort((a, b) => a.queuePosition - b.queuePosition);
         for (const it of queued) {
           if (runningCount >= cfg.maxParallelDownloads && !it.startNowOverride && !it.forced) break;
+          let hostKey = '';
+          try {
+            hostKey = new URL(it.url).hostname.toLowerCase();
+          } catch {
+            hostKey = '';
+          }
+          const matchedRule = cfg.hostRules.find((r) => hostKey && hostKey.includes(r.pattern.toLowerCase()));
+          const perHostCap = matchedRule?.maxConnections ?? (cfg.maxDownloadsPerHost > 0 ? cfg.maxDownloadsPerHost : 2);
+          if (hostKey && !it.forced && (hostRunning.get(hostKey) ?? 0) >= perHostCap) {
+            continue;
+          }
           it.state = DownloadState.RUNNING;
           it.startedAtMillis = it.startedAtMillis ?? now;
           runningCount++;
+          if (hostKey) hostRunning.set(hostKey, (hostRunning.get(hostKey) ?? 0) + 1);
           changed = true;
           if (it.isRealDownload) {
             realToStart.push(it);
@@ -1220,7 +1709,7 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const redownload = useCallback((id: number) => {
-    abortRealDownload(id);
+    abortRealDownload(id, true);
     setDownloads((prev) =>
       prev.map((d) =>
         d.id === id
@@ -1242,7 +1731,7 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
   }, [abortRealDownload]);
 
   const cancelDownload = useCallback((id: number) => {
-    abortRealDownload(id);
+    abortRealDownload(id, true);
     setDownloads((prev) =>
       prev.map((d) =>
         d.id === id ? { ...d, state: DownloadState.CANCELLED, failure: FailureKind.CANCELLED_BY_USER, bytesPerSecond: 0, etaSeconds: null } : d,
@@ -1265,7 +1754,7 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const deleteDownloads = useCallback((ids: number[], _deleteFiles: boolean) => {
-    ids.forEach((id) => abortRealDownload(id));
+    ids.forEach((id) => abortRealDownload(id, true));
     const set = new Set(ids);
     const removed = downloads.filter((d) => set.has(d.id));
     if (removed.length > 0) {
@@ -1453,21 +1942,48 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
     showToast(s.settingsExportDone);
   }, [downloads, lang, s.settingsExportDone, settings.defaultConnections, settings.maxParallelDownloads, settings.theme, showToast, streams.length, torrents.length]);
 
-  const resetDemoData = useCallback(() => {
+  const loadSamplePlayground = useCallback(() => {
     setDownloads(createInitialDownloads());
     setTorrents(createInitialTorrents());
     setStreams(createInitialStreams());
-    setSettings(DEFAULT_SETTINGS);
-    setEngineOptions(DEFAULT_ENGINE_OPTIONS);
-    setListPrefs(DEFAULT_LIST_PREFS);
-    showToast(s.actionReset);
-  }, [s.actionReset, showToast]);
+    setBookmarks(INITIAL_BOOKMARKS);
+    setHistory(INITIAL_HISTORY);
+    setSitePermissions(INITIAL_SITE_PERMISSIONS);
+    nextIdRef.current = 20;
+    showToast(lang === 'ar' ? 'تم تحميل بيانات المعاينة التجريبية' : 'Loaded sample playground data');
+  }, [lang, showToast]);
 
-  // Torrents actions
+  const clearWorkspaceData = useCallback(() => {
+    realControllersRef.current.forEach((ctrl) => ctrl.abort());
+    realControllersRef.current.clear();
+    partialMetaRef.current.forEach((m) => void deletePersistentPartial(m));
+    partialMetaRef.current.clear();
+    streamControllersRef.current.forEach((ctrl) => ctrl.abort());
+    streamControllersRef.current.clear();
+    blockedByPageRef.current.clear();
+    setDownloads([]);
+    setTorrents([]);
+    setStreams([]);
+    setBookmarks([]);
+    setHistory([]);
+    setSitePermissions([]);
+    setPageWatches([]);
+    setXraySnapshots({});
+    setTrashedDownloads([]);
+    setTrashedHistory([]);
+    setBrowserSettings((prev) => ({ ...prev, blockedTotal: 0, blockedHosts: [] }));
+    setSelectedDownloadId(null);
+    nextIdRef.current = 1;
+    showToast(lang === 'ar' ? 'تم مسح مساحة العمل والعودة للبداية النظيفة' : 'Cleared workspace to a clean state');
+  }, [lang, showToast]);
+
+  const resetDemoData = clearWorkspaceData;
+
+  // Torrents actions (real metadata stored locally; live P2P requires native client)
   const addTorrent = useCallback(
-    (opts: { name: string; hash: string; sequential: boolean; filePriorities?: FilePriority[] }) => {
-      const t = buildDemoTorrent(opts.name, opts.hash, opts.sequential);
-      if (opts.filePriorities) {
+    (opts: { name: string; hash: string; sequential: boolean; filePriorities?: FilePriority[]; metadata?: TorrentMetadata; trackers?: string[] }) => {
+      const t = buildLocalTorrentItem(opts.name, opts.hash, opts.sequential, opts.metadata, opts.trackers);
+      if (opts.filePriorities && t.files.length > 0) {
         t.files = t.files.map((f, i) => ({ ...f, priority: opts.filePriorities?.[i] ?? f.priority }));
       }
       setTorrents((prev) => [t, ...prev.filter((x) => x.id !== t.id)]);
@@ -1480,21 +1996,54 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
     setTorrents((prev) => prev.map((t) => (t.id === id ? { ...t, state: TorrentState.PAUSED, downloadRate: 0, uploadRate: 0, etaSeconds: null } : t)));
   }, []);
 
-  const resumeTorrent = useCallback((id: string) => {
-    setTorrents((prev) =>
-      prev.map((t) => (t.id === id ? { ...t, state: t.progress >= 1 ? TorrentState.SEEDING : TorrentState.DOWNLOADING } : t)),
-    );
-  }, []);
+  const resumeTorrent = useCallback(
+    (id: string) => {
+      const target = torrents.find((t) => t.id === id);
+      if (target && target.destinationLabel === 'Native torrent client required') {
+        showToast(
+          lang === 'ar'
+            ? 'تنزيل التورنت عبر P2P يتطلب عميلاً أصلياً — تم حفظ البيانات الوصفية محلياً فقط.'
+            : 'Live P2P torrent downloading requires a native client — metadata is saved locally only.',
+        );
+        return;
+      }
+      setTorrents((prev) =>
+        prev.map((t) => (t.id === id ? { ...t, state: t.progress >= 1 ? TorrentState.SEEDING : TorrentState.DOWNLOADING } : t)),
+      );
+    },
+    [lang, showToast, torrents],
+  );
 
-  const recheckTorrent = useCallback((id: string) => {
-    setTorrents((prev) => prev.map((t) => (t.id === id ? { ...t, state: TorrentState.CHECKING } : t)));
-    window.setTimeout(() => {
-      setTorrents((prev) => prev.map((t) => (t.id === id ? { ...t, state: t.progress >= 1 ? TorrentState.SEEDING : TorrentState.DOWNLOADING } : t)));
-    }, 900);
-  }, []);
+  const recheckTorrent = useCallback(
+    (id: string) => {
+      const target = torrents.find((t) => t.id === id);
+      if (target && target.destinationLabel === 'Native torrent client required') {
+        showToast(
+          lang === 'ar'
+            ? 'فحص القطع متاح فقط بعد تنزيل الملفات عبر عميل تورنت أصلي.'
+            : 'Piece rechecking requires files downloaded by a native torrent client.',
+        );
+        return;
+      }
+      setTorrents((prev) => prev.map((t) => (t.id === id ? { ...t, state: TorrentState.CHECKING } : t)));
+      window.setTimeout(() => {
+        setTorrents((prev) => prev.map((t) => (t.id === id ? { ...t, state: t.progress >= 1 ? TorrentState.SEEDING : TorrentState.DOWNLOADING } : t)));
+      }, 900);
+    },
+    [lang, showToast, torrents],
+  );
 
   const reannounceTorrent = useCallback(
     (id: string) => {
+      const target = torrents.find((t) => t.id === id);
+      if (target && target.destinationLabel === 'Native torrent client required') {
+        showToast(
+          lang === 'ar'
+            ? 'إعادة الإعلان للمتتبعات (UDP/HTTP) غير مدعومة في المتصفح.'
+            : 'Tracker announce (UDP/HTTP) requires a native torrent client.',
+        );
+        return;
+      }
       setTorrents((prev) =>
         prev.map((t) =>
           t.id === id ? { ...t, trackers: t.trackers.map((tr) => ({ ...tr, updating: false, working: true, message: `Announced (${new Date().toLocaleTimeString()})` })) } : t,
@@ -1502,7 +2051,7 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
       );
       showToast(s.torrentAnnounce);
     },
-    [s.torrentAnnounce, showToast],
+    [lang, s.torrentAnnounce, showToast, torrents],
   );
 
   const removeTorrent = useCallback((id: string) => setTorrents((prev) => prev.filter((t) => t.id !== id)), []);
@@ -1521,7 +2070,7 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
     setTorrentSettings((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  // Real public HLS/DASH segment downloader (unencrypted VOD only, capped at 100 MB)
+  // Real public HLS/DASH segment downloader with per-segment exponential-backoff retries, OPFS/IDB resume & companion tracks
   const startRealStream = useCallback(async (entry: StreamEntry) => {
     const segUrls = entry.segmentUrls ?? [];
     if (segUrls.length === 0 || streamControllersRef.current.has(entry.id)) return;
@@ -1530,31 +2079,55 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
     const MAX_STREAM_BYTES = 100 * MB;
     const allUrls = entry.initUrl ? [entry.initUrl, ...segUrls] : segUrls;
     const totalParts = allUrls.length;
+    const startIndex = Math.max(0, Math.min(totalParts, entry.partsDone || 0));
     const startedAt = Date.now();
-    const parts: Uint8Array[] = [];
-    let bytes = 0;
+    let bytes = entry.bytes || 0;
+    let storageKind: 'opfs' | 'idb' = isOpfsSupported() ? 'opfs' : 'idb';
 
     setStreams((prev) =>
       prev.map((st) =>
-        st.id === entry.id ? { ...st, state: StreamJobState.DOWNLOADING, partsTotal: totalParts, partsDone: 0, bytes: 0, errorMessage: null } : st,
+        st.id === entry.id ? { ...st, state: StreamJobState.DOWNLOADING, partsTotal: totalParts, errorMessage: null } : st,
       ),
     );
 
-    try {
-      for (let i = 0; i < totalParts; i++) {
+    const fetchWithRetry = async (targetUrl: string, segLabel: string): Promise<Uint8Array> => {
+      const delays = [500, 1500, 3500];
+      let lastErr: Error | null = null;
+      for (let attempt = 0; attempt <= delays.length; attempt++) {
         if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-        const segUrl = allUrls[i];
-        const qs = new URLSearchParams({ url: segUrl, filename: `seg-${i}` });
-        const res = await fetch(`/api/download?${qs.toString()}`, { signal: ctrl.signal });
-        if (!res.ok) {
-          throw new Error(`Segment ${i + 1} failed (HTTP ${res.status})`);
+        try {
+          const qs = new URLSearchParams({ url: targetUrl, filename: segLabel });
+          const headers: Record<string, string> = {};
+          if (vaultTokenRef.current) headers['X-Vault-Token'] = vaultTokenRef.current;
+          const res = await fetch(`/api/download?${qs.toString()}`, { signal: ctrl.signal, headers });
+          if (!res.ok) throw new Error(`${segLabel} failed (HTTP ${res.status})`);
+          return new Uint8Array(await res.arrayBuffer());
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          lastErr = err instanceof Error ? err : new Error('Segment fetch failed');
+          if (attempt < delays.length) {
+            await new Promise<void>((resolve) => {
+              const t = window.setTimeout(resolve, delays[attempt]);
+              ctrl.signal.addEventListener('abort', () => {
+                window.clearTimeout(t);
+                resolve();
+              }, { once: true });
+            });
+          }
         }
-        const buf = new Uint8Array(await res.arrayBuffer());
+      }
+      throw lastErr ?? new Error(`${segLabel} failed`);
+    };
+
+    try {
+      for (let i = startIndex; i < totalParts; i++) {
+        if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        const buf = await fetchWithRetry(allUrls[i], `seg-${i}`);
         bytes += buf.byteLength;
         if (bytes > MAX_STREAM_BYTES) {
           throw new Error('Merged stream exceeded the 100 MB browser safety cap.');
         }
-        parts.push(buf);
+        storageKind = await writeStreamSegmentChunk(entry.id, i, buf);
         const elapsed = Math.max(0.2, (Date.now() - startedAt) / 1000);
         const rate = Math.round(bytes / elapsed);
         setStreams((prev) =>
@@ -1569,14 +2142,45 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
       );
       const isTs = !entry.initUrl && segUrls[0]?.toLowerCase().includes('.ts');
       const mimeType = isTs ? 'video/mp2t' : 'video/mp4';
-      const copies = parts.map((p) => {
-        const c = new Uint8Array(p.byteLength);
-        c.set(p);
-        return c;
-      });
-      const blob = new Blob(copies, { type: mimeType });
+      const blobs: Blob[] = [];
+      for (let i = 0; i < totalParts; i++) {
+        const partBlob = await readStreamSegmentChunk(entry.id, i, storageKind);
+        if (!partBlob) throw new Error(`Missing cached segment ${i + 1} during assembly.`);
+        blobs.push(partBlob);
+      }
+      const blob = new Blob(blobs, { type: mimeType });
       const outName = isTs && /\.mp4$/i.test(entry.fileName) ? entry.fileName.replace(/\.mp4$/i, '.ts') : entry.fileName;
       await triggerBrowserSave(blob, outName);
+
+      // Save selected separate audio / subtitle companion tracks honestly alongside the video
+      if (entry.audioUrl) {
+        try {
+          const audioBytes = await fetchWithRetry(entry.audioUrl, entry.audioFileName || 'audio-track');
+          const audioCopy = new Uint8Array(audioBytes.byteLength);
+          audioCopy.set(audioBytes);
+          const audioName = entry.audioFileName || outName.replace(/\.[^.]+$/, '') + '.audio.m4a';
+          await triggerBrowserSave(new Blob([audioCopy], { type: 'audio/mp4' }), audioName);
+        } catch {
+          showToastRef.current(
+            lang === 'ar' ? 'تعذر تنزيل المسار الصوتي المرافق.' : 'Could not download companion audio track.',
+          );
+        }
+      }
+      if (entry.subtitleUrl) {
+        try {
+          const subBytes = await fetchWithRetry(entry.subtitleUrl, entry.subtitleFileName || 'subtitles.vtt');
+          const subCopy = new Uint8Array(subBytes.byteLength);
+          subCopy.set(subBytes);
+          const subName = entry.subtitleFileName || outName.replace(/\.[^.]+$/, '') + '.vtt';
+          await triggerBrowserSave(new Blob([subCopy], { type: 'text/vtt' }), subName);
+        } catch {
+          showToastRef.current(
+            lang === 'ar' ? 'تعذر تنزيل ملف الترجمة المرافق.' : 'Could not download companion subtitle track.',
+          );
+        }
+      }
+
+      await cleanupStreamSegments(entry.id);
       setStreams((prev) =>
         prev.map((st) => (st.id === entry.id ? { ...st, fileName: outName, state: StreamJobState.COMPLETED, bytesPerSecond: 0 } : st)),
       );
@@ -1593,7 +2197,7 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
         streamControllersRef.current.delete(entry.id);
       }
     }
-  }, []);
+  }, [lang]);
 
   // Streams actions
   const addStream = useCallback(
@@ -1613,6 +2217,10 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
         bytesPerSecond: isReal ? 0 : 1_800_000,
         audioLabel: entry.audioLabel,
         subtitleLabel: entry.subtitleLabel,
+        audioUrl: entry.audioUrl ?? null,
+        subtitleUrl: entry.subtitleUrl ?? null,
+        audioFileName: entry.audioFileName ?? null,
+        subtitleFileName: entry.subtitleFileName ?? null,
         createdAtMillis: Date.now(),
         isReal,
         initUrl: entry.initUrl ?? null,
@@ -1660,6 +2268,7 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
       ctrl.abort();
       streamControllersRef.current.delete(id);
     }
+    void cleanupStreamSegments(id);
     setStreams((prev) => prev.filter((st) => st.id !== id));
   }, []);
 
@@ -1768,7 +2377,11 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
       const res = await fetch('/api/xray', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: watch.url, adblockEnabled: adblockForSite }),
+        body: JSON.stringify({
+          url: watch.url,
+          adblockEnabled: adblockForSite,
+          blockedHosts: browserSettingsRef.current.blockedHosts ?? [],
+        }),
       });
       const data = (await res.json()) as XrayReport & { error?: string };
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -1932,6 +2545,188 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
 
   const deleteSitePermission = useCallback((site: string) => setSitePermissions((prev) => prev.filter((p) => p.site !== site)), []);
   const updateBrowserSettings = useCallback((patch: Partial<BrowserSettings>) => setBrowserSettings((prev) => ({ ...prev, ...patch })), []);
+  const toggleBlockedHost = useCallback((rawHost: string): boolean => {
+    const host = rawHost.trim().toLowerCase().replace(/^www\./, '');
+    if (!host) return false;
+    let added = false;
+    setBrowserSettings((prev) => {
+      const current = prev.blockedHosts ?? [];
+      if (current.includes(host)) {
+        added = false;
+        return { ...prev, blockedHosts: current.filter((h) => h !== host) };
+      }
+      added = true;
+      return { ...prev, blockedHosts: [...current, host], blockedTotal: prev.blockedTotal + 1 };
+    });
+    return added;
+  }, []);
+  const recordBlockedForUrl = useCallback((rawUrl: string, count: number) => {
+    if (!rawUrl || count <= 0) return;
+    const prevCount = blockedByPageRef.current.get(rawUrl) ?? 0;
+    if (count > prevCount) {
+      blockedByPageRef.current.set(rawUrl, count);
+      const delta = count - prevCount;
+      setBrowserSettings((prev) => ({ ...prev, blockedTotal: prev.blockedTotal + delta }));
+    }
+  }, []);
+  const enableBuiltinTrackers = useCallback((): number => {
+    let added = 0;
+    setBrowserSettings((prev) => {
+      const merged = new Set((prev.blockedHosts ?? []).map((h) => h.toLowerCase()));
+      for (const h of BUILTIN_TRACKER_HOSTS) {
+        if (!merged.has(h)) {
+          merged.add(h);
+          added += 1;
+        }
+      }
+      return { ...prev, adblockEnabled: true, blockedHosts: Array.from(merged) };
+    });
+    return added;
+  }, []);
+
+  const removeVerifiedHashEntry = useCallback((hexKey: string) => {
+    void removeVerifiedHash(hexKey);
+    setVerifiedHashes((prev) => prev.filter((h) => h.key !== hexKey));
+  }, []);
+
+  const openPreview = useCallback((downloadId: number) => setPreviewDownloadId(downloadId), []);
+  const closePreview = useCallback(() => setPreviewDownloadId(null), []);
+  const openAuthVault = useCallback(() => setAuthVaultOpen(true), []);
+  const closeAuthVault = useCallback(() => setAuthVaultOpen(false), []);
+
+  const ensureVaultSession = useCallback(async (): Promise<string | null> => {
+    if (vaultTokenRef.current) return vaultTokenRef.current;
+    try {
+      const res = await fetch('/api/vault/session', { method: 'POST' });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { token?: string };
+      if (data.token) {
+        vaultTokenRef.current = data.token;
+        setVaultToken(data.token);
+        return data.token;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }, []);
+
+  const addVaultHost = useCallback(async (host: string, headers: Record<string, string>) => {
+    const token = await ensureVaultSession();
+    if (!token) return { ok: false, error: 'Could not open ephemeral vault session.' };
+    try {
+      const res = await fetch('/api/vault/hosts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Vault-Token': token },
+        body: JSON.stringify({ host, headers }),
+      });
+      const data = (await res.json()) as { hosts?: Array<{ host: string; headerNames: string[]; expiresAt: number }>; error?: string };
+      if (!res.ok) return { ok: false, error: data.error || `HTTP ${res.status}` };
+      setVaultHosts(data.hosts ?? []);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Vault error' };
+    }
+  }, [ensureVaultSession]);
+
+  const removeVaultHost = useCallback(async (host: string) => {
+    const token = vaultTokenRef.current;
+    if (!token) return;
+    try {
+      const res = await fetch(`/api/vault/hosts/${encodeURIComponent(host)}`, {
+        method: 'DELETE',
+        headers: { 'X-Vault-Token': token },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { hosts?: Array<{ host: string; headerNames: string[]; expiresAt: number }> };
+        setVaultHosts(data.hosts ?? []);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const clearVault = useCallback(async () => {
+    const token = vaultTokenRef.current;
+    vaultTokenRef.current = null;
+    setVaultToken(null);
+    setVaultHosts([]);
+    if (!token) return;
+    try {
+      await fetch('/api/vault/session', { method: 'DELETE', headers: { 'X-Vault-Token': token } });
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshBridgeToken = useCallback(async () => {
+    try {
+      const res = await fetch('/api/bridge/token', { headers: { 'X-PowerFast-UI': '1' } });
+      if (!res.ok) return;
+      const data = (await res.json()) as { token?: string; pendingCount?: number };
+      if (data.token) setBridgeToken(data.token);
+      if (typeof data.pendingCount === 'number') setBridgePendingCount(data.pendingCount);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const rotateBridgeToken = useCallback(async () => {
+    try {
+      const res = await fetch('/api/bridge/rotate', {
+        method: 'POST',
+        headers: { 'X-PowerFast-UI': '1' },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { token?: string; pendingCount?: number };
+      if (data.token) setBridgeToken(data.token);
+      if (typeof data.pendingCount === 'number') setBridgePendingCount(data.pendingCount);
+      showToastRef.current(lang === 'ar' ? 'تم تدوير رمز الجسر بنجاح.' : 'Bridge token rotated.');
+    } catch {
+      // ignore
+    }
+  }, [lang]);
+
+  const pollBridgeNow = useCallback(async (): Promise<number> => {
+    if (!bridgeToken) return 0;
+    try {
+      const res = await fetch('/api/bridge/poll', {
+        headers: { Authorization: `Bearer ${bridgeToken}` },
+      });
+      if (!res.ok) return 0;
+      const data = (await res.json()) as {
+        items?: Array<{ id: string; url: string; title?: string; pageUrl?: string }>;
+        pendingCount?: number;
+      };
+      setBridgePendingCount(data.pendingCount ?? 0);
+      const items = data.items ?? [];
+      if (items.length > 0) {
+        addBatch(
+          items.map((x) => x.url),
+          {
+            fileNames: Object.fromEntries(items.filter((x) => x.title).map((x) => [x.url, x.title!])),
+          },
+        );
+        showToastRef.current(
+          lang === 'ar'
+            ? `تم استقبال ${items.length} رابط من الإضافة`
+            : `Received ${items.length} link(s) from extension bridge`,
+        );
+      }
+      return items.length;
+    } catch {
+      return 0;
+    }
+  }, [addBatch, bridgeToken, lang]);
+
+  useEffect(() => {
+    if (!bridgeEnabled || !bridgeToken) return;
+    const t = window.setInterval(() => {
+      void pollBridgeNow();
+    }, 4000);
+    return () => window.clearInterval(t);
+  }, [bridgeEnabled, bridgeToken, pollBridgeNow]);
+
   const incrementBlocked = useCallback((count = 1) => setBrowserSettings((prev) => ({ ...prev, blockedTotal: prev.blockedTotal + count })), []);
 
   const openSettings = useCallback((section: SettingsSection = 'general') => {
@@ -1996,7 +2791,7 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
     isRtl,
     isDark,
     arabicDigits,
-    freeSpaceBytes: FREE_SPACE_BYTES,
+    freeSpaceBytes,
     downloads,
     settings,
     engineOptions,
@@ -2010,6 +2805,8 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
     sitePermissions,
     browserSettings,
     speedHistory,
+    storageUsageBytes,
+    storageWarning,
     activeRoute,
     setActiveRoute,
     settingsSection,
@@ -2085,6 +2882,8 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
     exportLinks,
     exportDiagnostics,
     resetDemoData,
+    loadSamplePlayground,
+    clearWorkspaceData,
     addTorrent,
     pauseTorrent,
     resumeTorrent,
@@ -2111,7 +2910,32 @@ export function PowerFastProvider({ children }: { children: React.ReactNode }) {
     updateSitePermission,
     deleteSitePermission,
     updateBrowserSettings,
+    toggleBlockedHost,
+    enableBuiltinTrackers,
+    recordBlockedForUrl,
     incrementBlocked,
+    persistedStorageBackend,
+    verifiedHashes,
+    removeVerifiedHashEntry,
+    previewDownloadId,
+    openPreview,
+    closePreview,
+    startRealDownloadToDisk,
+    authVaultOpen,
+    openAuthVault,
+    closeAuthVault,
+    vaultToken,
+    vaultHosts,
+    addVaultHost,
+    removeVaultHost,
+    clearVault,
+    bridgeToken,
+    bridgeEnabled,
+    bridgePendingCount,
+    setBridgeEnabled,
+    refreshBridgeToken,
+    rotateBridgeToken,
+    pollBridgeNow,
   };
 
   return <PowerFastContext.Provider value={value}>{children}</PowerFastContext.Provider>;

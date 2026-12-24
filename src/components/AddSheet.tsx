@@ -44,6 +44,9 @@ export function AddSheet() {
     setSelectedDownloadId,
     updateSettings,
     showToast,
+    verifiedHashes,
+    openAuthVault,
+    vaultHosts,
   } = usePowerFast();
 
   const [url, setUrl] = useState('');
@@ -160,8 +163,12 @@ export function AddSheet() {
   const duplicateByHash = useMemo(() => {
     const norm = normalizeChecksumForMatch(checksumValue);
     if (!norm || norm.length < 32) return null;
-    return downloads.find((d) => normalizeChecksumForMatch(d.checksum) === norm) ?? null;
-  }, [checksumValue, downloads]);
+    const live = downloads.find((d) => normalizeChecksumForMatch(d.checksum) === norm);
+    if (live) return { fileName: live.fileName, id: live.id, fromCatalog: false };
+    const archived = verifiedHashes.find((h) => h.hex.toLowerCase() === norm.toLowerCase());
+    if (archived) return { fileName: archived.fileName, id: null, fromCatalog: true };
+    return null;
+  }, [checksumValue, downloads, verifiedHashes]);
 
   const handleSidecarFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
@@ -405,9 +412,11 @@ export function AddSheet() {
                       </>
                     )}
                   </div>
-                  <div className="text-on-surface-variant tabular-nums">
-                    {fmt(s.addFreeSpace, formatItemBytes(freeSpaceBytes, listPrefs.sizeUnits, arabicDigits))}
-                  </div>
+                  {freeSpaceBytes != null && (
+                    <div className="text-on-surface-variant tabular-nums">
+                      {fmt(s.addFreeSpace, formatItemBytes(freeSpaceBytes, listPrefs.sizeUnits, arabicDigits))}
+                    </div>
+                  )}
                 </div>
               ) : null}
             </div>
@@ -481,12 +490,31 @@ export function AddSheet() {
                 </button>
                 {advancedOpen && (
                   <div className="p-4 space-y-4 border-t border-outline-variant/60">
-                    <div>
+                    <div className={willUseSimulation ? '' : 'opacity-65'}>
                       <div className="flex justify-between text-xs font-medium text-on-surface-variant mb-1">
-                        <span>{fmt(s.addConnections, connections)}</span>
+                        <span>{fmt(s.addConnections, willUseSimulation ? connections : 1)}</span>
+                        {!willUseSimulation && (
+                          <span className="text-[10px] font-semibold text-warning">
+                            {isRtl ? 'التطبيق المرافق فقط' : 'Companion app only'}
+                          </span>
+                        )}
                       </div>
-                      <input type="range" min={1} max={16} value={connections} onChange={(e) => setConnections(Number(e.target.value))} className="w-full accent-primary" />
-                      <p className="text-[11px] text-on-surface-variant mt-0.5">{s.addConnectionsNote}</p>
+                      <input
+                        type="range"
+                        min={1}
+                        max={16}
+                        value={willUseSimulation ? connections : 1}
+                        disabled={!willUseSimulation}
+                        onChange={(e) => setConnections(Number(e.target.value))}
+                        className="w-full accent-primary disabled:cursor-not-allowed"
+                      />
+                      <p className="text-[11px] text-on-surface-variant mt-0.5">
+                        {willUseSimulation
+                          ? s.addConnectionsNote
+                          : (isRtl
+                              ? 'تعدد الاتصالات (1–16) متاح فقط في التطبيق المرافق؛ وضع الويب يستخدم تدفق HTTP واحد قابل للاستئناف.'
+                              : 'Multi-part splitting (1–16) requires the native companion app; web mode uses a single resumable HTTP stream.')}
+                      </p>
                     </div>
 
                     <div>
@@ -502,11 +530,47 @@ export function AddSheet() {
                     </div>
 
                     <div className="space-y-2">
-                      <div className="text-xs font-semibold text-on-surface-variant">{s.addHeaders}</div>
-                      <input dir="ltr" value={referer} onChange={(e) => setReferer(e.target.value)} placeholder={s.addReferer} className="w-full rounded-xl border border-outline-variant bg-surface-container px-3 py-2 text-xs font-mono" />
-                      <input dir="ltr" value={cookie} onChange={(e) => setCookie(e.target.value)} placeholder={s.addCookie} className="w-full rounded-xl border border-outline-variant bg-surface-container px-3 py-2 text-xs font-mono" />
-                      <input dir="ltr" value={userAgent} onChange={(e) => setUserAgent(e.target.value)} placeholder={s.addUserAgent} className="w-full rounded-xl border border-outline-variant bg-surface-container px-3 py-2 text-xs font-mono" />
-                      <p className="text-[11px] text-on-surface-variant">{s.addHeadersNote}</p>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-semibold text-on-surface-variant">{s.addHeaders}</div>
+                        <button
+                          type="button"
+                          onClick={openAuthVault}
+                          className="inline-flex items-center gap-1 rounded-lg border border-primary/40 bg-primary-container/50 px-2.5 py-1 text-[11px] font-semibold text-primary hover:bg-primary-container cursor-pointer"
+                        >
+                          {isRtl
+                            ? `فتح خزنة المصادقة (${vaultHosts.length})`
+                            : `Open Auth Vault (${vaultHosts.length})`}
+                        </button>
+                      </div>
+                      <input
+                        dir="ltr"
+                        disabled={!willUseSimulation}
+                        value={referer}
+                        onChange={(e) => setReferer(e.target.value)}
+                        placeholder={s.addReferer}
+                        className="w-full rounded-xl border border-outline-variant bg-surface-container px-3 py-2 text-xs font-mono disabled:opacity-50 disabled:cursor-not-allowed"
+                      />
+                      <input
+                        dir="ltr"
+                        disabled={!willUseSimulation}
+                        value={cookie}
+                        onChange={(e) => setCookie(e.target.value)}
+                        placeholder={s.addCookie}
+                        className="w-full rounded-xl border border-outline-variant bg-surface-container px-3 py-2 text-xs font-mono disabled:opacity-50 disabled:cursor-not-allowed"
+                      />
+                      <input
+                        dir="ltr"
+                        disabled={!willUseSimulation}
+                        value={userAgent}
+                        onChange={(e) => setUserAgent(e.target.value)}
+                        placeholder={s.addUserAgent}
+                        className="w-full rounded-xl border border-outline-variant bg-surface-container px-3 py-2 text-xs font-mono disabled:opacity-50 disabled:cursor-not-allowed"
+                      />
+                      <p className="text-[11px] text-on-surface-variant">
+                        {isRtl
+                          ? 'تجنباً لتخزين الأسرار في المتصفح، أضف ترويسات المصادقة المؤقتة لكل نطاق عبر خزنة المصادقة أعلاه.'
+                          : 'To avoid saving secrets in browser storage, store per-domain headers in the ephemeral Session Auth Vault above.'}
+                      </p>
                     </div>
 
                     <div className="space-y-2">
@@ -551,21 +615,27 @@ export function AddSheet() {
                           <div className="flex items-start gap-2 min-w-0">
                             <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-0.5" />
                             <span className="truncate">
-                              {isRtl
-                                ? `تطابق بالبصمة مع ملف موجود: ${duplicateByHash.fileName}`
-                                : `Duplicate hash matches existing item: ${duplicateByHash.fileName}`}
+                              {duplicateByHash.fromCatalog
+                                ? (isRtl
+                                    ? `تم تنزيل هذا الملف والتحقق منه سابقاً: ${duplicateByHash.fileName}`
+                                    : `Already verified in hash catalog: ${duplicateByHash.fileName}`)
+                                : (isRtl
+                                    ? `تطابق بالبصمة مع ملف موجود: ${duplicateByHash.fileName}`
+                                    : `Duplicate hash matches existing item: ${duplicateByHash.fileName}`)}
                             </span>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              closeAddModal();
-                              openDownloadDetails(duplicateByHash.id);
-                            }}
-                            className="shrink-0 rounded-lg border border-outline-variant bg-surface-card px-2 py-0.5 text-[11px] font-medium cursor-pointer"
-                          >
-                            {isRtl ? 'فتح' : 'Open'}
-                          </button>
+                          {duplicateByHash.id != null && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                closeAddModal();
+                                openDownloadDetails(duplicateByHash.id!);
+                              }}
+                              className="shrink-0 rounded-lg border border-outline-variant bg-surface-card px-2 py-0.5 text-[11px] font-medium cursor-pointer"
+                            >
+                              {isRtl ? 'فتح' : 'Open'}
+                            </button>
+                          )}
                         </div>
                       )}
                       {checksumBad && <p className="text-xs text-error">{s.addChecksumInvalid}</p>}

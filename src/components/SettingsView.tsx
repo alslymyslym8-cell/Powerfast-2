@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Database,
   Download,
@@ -6,6 +6,7 @@ import {
   FolderOpen,
   Globe,
   Info,
+  KeyRound,
   Magnet,
   Palette,
   Puzzle,
@@ -13,6 +14,7 @@ import {
   RotateCcw,
   Shield,
   Sliders,
+  Smartphone,
   Trash2,
   Upload,
   Wifi,
@@ -32,6 +34,9 @@ import { parseHostRules, parseProxies } from '../logic/listLogic';
 import { downloadCompanionExtensionZip } from '../logic/extensionPack';
 import { SettingsSection, usePowerFast } from '../store/usePowerFastStore';
 import { PWAInstallButton } from './PWAInstallButton';
+import { CompanionBridgePanel } from './CompanionBridgePanel';
+import { CloudSyncPanel } from './CloudSyncPanel';
+import { BUILTIN_TRACKER_HOST_COUNT } from '../logic/trackerHosts';
 import { ruleLabelOf, SpeedGraph, StepperRow, SwitchRow, ValueRow } from './Common';
 import { fmt } from '../i18n/strings';
 
@@ -65,6 +70,10 @@ export function SettingsView() {
     exportLinks,
     exportDiagnostics,
     resetDemoData,
+    loadSamplePlayground,
+    toggleBlockedHost,
+    storageUsageBytes,
+    storageWarning,
     folderPickerSupported,
     saveFolderName,
     chooseSaveFolder,
@@ -74,7 +83,34 @@ export function SettingsView() {
     emptyTrash,
     isRtl,
     showToast,
+    enableBuiltinTrackers,
+    persistedStorageBackend,
+    verifiedHashes,
+    removeVerifiedHashEntry,
+    openAuthVault,
+    vaultHosts,
   } = usePowerFast();
+  const [serverStatus, setServerStatus] = useState<{
+    maxDownloadBytes: number;
+    dailyIpBudgetBytes: number;
+    remainingIpBudgetBytes: number;
+    jsRenderAvailable: boolean;
+    concurrency: { globalActive: number; maxGlobal: number; maxPerIp: number; maxPerHost: number };
+  } | null>(null);
+
+  useEffect(() => {
+    if (settingsSection !== 'data') return;
+    let active = true;
+    fetch('/api/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (active && d && d.ok) setServerStatus(d);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [settingsSection]);
 
   const [proxyDraft, setProxyDraft] = useState(settings.proxy ?? '');
   const [windowDraft, setWindowDraft] = useState(settings.dailyWindow ?? '');
@@ -83,6 +119,7 @@ export function SettingsView() {
   const [speedDraft, setSpeedDraft] = useState(settings.globalSpeedLimitBytesPerSecond ? String(Math.round(settings.globalSpeedLimitBytesPerSecond / 1024)) : '');
   const [newAdName, setNewAdName] = useState('');
   const [newAdUrl, setNewAdUrl] = useState('');
+  const [newBlockedHost, setNewBlockedHost] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
 
   const proxyBad = proxyDraft.trim().length > 0 && !proxyValid(proxyDraft);
@@ -109,6 +146,7 @@ export function SettingsView() {
     { id: 'appearance', label: s.settingsTabAppearance, icon: Palette },
     { id: 'network', label: s.settingsTabNetwork, icon: Wifi },
     { id: 'browser', label: s.settingsTabBrowser, icon: Globe },
+    { id: 'companion', label: isRtl ? 'التطبيق المرافق' : 'Companion App', icon: Smartphone },
     { id: 'torrent', label: s.settingsTabTorrent, icon: Magnet },
     { id: 'data', label: s.settingsTabData, icon: Database },
   ];
@@ -180,7 +218,12 @@ export function SettingsView() {
                   onChange={(v) => updateSettings({ defaultConnections: v })}
                 />
                 <div className="flex items-center justify-between gap-3 py-2.5">
-                  <span className="text-sm font-medium">{s.settingsSpeedLimit} (KB/s)</span>
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium">{s.settingsSpeedLimit} (KB/s)</div>
+                    <p className="text-[11px] text-on-surface-variant">
+                      {isRtl ? 'يُطبَّق فعلياً على سرعة التنزيل المباشر.' : 'Actively throttles real proxied downloads.'}
+                    </p>
+                  </div>
                   <input
                     type="number"
                     min={0}
@@ -272,7 +315,17 @@ export function SettingsView() {
               </section>
 
               <section className="rounded-2xl border border-outline-variant/60 bg-surface-card px-4 py-3 divide-y divide-outline-variant/40">
-                <h2 className="text-xs font-semibold text-primary pb-2">{s.settingsGroupAdvanced}</h2>
+                <div className="flex items-center justify-between gap-2 pb-2">
+                  <h2 className="text-xs font-semibold text-primary">{s.settingsGroupAdvanced}</h2>
+                  <span className="rounded-full bg-warning-container px-2 py-0.5 text-[10px] font-semibold text-on-warning-container">
+                    {isRtl ? 'تطبيق Android / أصلي فقط' : 'Native Companion Only'}
+                  </span>
+                </div>
+                <p className="py-2 text-[11px] text-on-surface-variant">
+                  {isRtl
+                    ? 'تُحفظ هذه الخيارات للنسخة الأصلية والتصدير؛ أما متصفح الويب فيدعم الاستئناف بـ Range وتحديد السرعة وتحقق MD5/SHA.'
+                    : 'Saved for export & native Android companion. On the web, HTTP Range resume, speed throttling, and MD5/SHA verification are enforced directly.'}
+                </p>
                 <div className="flex items-center justify-between gap-3 py-2.5">
                   <span className="text-sm font-medium">{s.settingsSplitMode}</span>
                   <select
@@ -412,7 +465,17 @@ export function SettingsView() {
           {settingsSection === 'network' && (
             <>
               <section className="rounded-2xl border border-outline-variant/60 bg-surface-card px-4 py-3 space-y-2 divide-y divide-outline-variant/40">
-                <h2 className="text-xs font-semibold text-primary pb-1">{s.settingsGroupNetwork}</h2>
+                <div className="flex items-center justify-between gap-2 pb-1">
+                  <h2 className="text-xs font-semibold text-primary">{s.settingsGroupNetwork}</h2>
+                  <span className="rounded-full bg-warning-container px-2 py-0.5 text-[10px] font-semibold text-on-warning-container">
+                    {isRtl ? 'معاينة / Android فقط' : 'Planned / Native Only'}
+                  </span>
+                </div>
+                <p className="py-1.5 text-[11px] text-on-surface-variant">
+                  {isRtl
+                    ? 'المتصفح لا يدعم SOCKS5 أو فرض Wi-Fi خاماً لتنزيلات الويب؛ تُحفظ هذه القواعد للتكوين والتطبيق الأصلي.'
+                    : 'Web browsers cannot open raw SOCKS5 TCP sockets or force Wi-Fi routing; these rules are stored for config export and the native app.'}
+                </p>
                 <div className="flex items-center justify-between gap-3 py-2.5">
                   <span className="text-sm font-medium">{s.settingsNetworkRule}</span>
                   <select
@@ -513,6 +576,11 @@ export function SettingsView() {
                 <SwitchRow title={s.browserBlockImages} checked={browserSettings.blockImages} onChange={(v) => updateBrowserSettings({ blockImages: v })} />
                 <SwitchRow title={s.browserPopupBlocker} checked={browserSettings.popupBlocker} onChange={(v) => updateBrowserSettings({ popupBlocker: v })} />
                 <SwitchRow title={s.browserSaveHistory} checked={browserSettings.historyEnabled} onChange={(v) => updateBrowserSettings({ historyEnabled: v })} />
+                <SwitchRow
+                  title={isRtl ? 'تذكّر التبويبات المفتوحة' : 'Remember open tabs'}
+                  checked={browserSettings.rememberTabs}
+                  onChange={(v) => updateBrowserSettings({ rememberTabs: v })}
+                />
                 <div className="flex items-center justify-between gap-3 py-2.5">
                   <span className="text-sm font-medium">{s.browserSearchEngine}</span>
                   <select
@@ -583,6 +651,76 @@ export function SettingsView() {
               </section>
 
               <section className="rounded-2xl border border-outline-variant/60 bg-surface-card p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-xs font-semibold text-primary">
+                    {isRtl ? `النطاقات المحظورة عالمياً (${(browserSettings.blockedHosts ?? []).length})` : `Global Blocked Hosts (${(browserSettings.blockedHosts ?? []).length})`}
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const added = enableBuiltinTrackers();
+                      showToast(
+                        isRtl
+                          ? `تم تفعيل ${added} نطاق جديد من القائمة المدمجة (${BUILTIN_TRACKER_HOST_COUNT} إجمالاً).`
+                          : `Added ${added} domain(s) from built-in tracker list (${BUILTIN_TRACKER_HOST_COUNT} total).`,
+                      );
+                    }}
+                    className="rounded-lg border border-primary/40 bg-primary-container/50 px-2.5 py-1 text-[11px] font-semibold text-primary hover:bg-primary-container cursor-pointer"
+                  >
+                    {isRtl
+                      ? `تفعيل قائمة المتعقّبات (${BUILTIN_TRACKER_HOST_COUNT})`
+                      : `Enable tracker list (${BUILTIN_TRACKER_HOST_COUNT})`}
+                  </button>
+                </div>
+                <p className="text-[11px] text-on-surface-variant">
+                  {isRtl
+                    ? `قائمة فعلية تُطبّق أثناء فحص المتصفح وX-Ray ومراقب الصفحات (${BUILTIN_TRACKER_HOST_COUNT} نطاقاً مدمجاً قابلاً للتفعيل).`
+                    : `Real enforced list filtered out of live scans, X-Ray, and Page Watchers (${BUILTIN_TRACKER_HOST_COUNT} built-in domains available).`}
+                </p>
+                <div className="flex gap-2">
+                  <input
+                    dir="ltr"
+                    value={newBlockedHost}
+                    onChange={(e) => setNewBlockedHost(e.target.value)}
+                    placeholder="ads.example.com"
+                    className="flex-1 rounded-xl border border-outline-variant bg-surface-container px-3 py-2 text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const clean = newBlockedHost.trim().toLowerCase().replace(/^www\./, '');
+                      if (clean && !(browserSettings.blockedHosts ?? []).includes(clean)) {
+                        toggleBlockedHost(clean);
+                        setNewBlockedHost('');
+                      }
+                    }}
+                    className="rounded-xl bg-primary px-3.5 py-2 text-xs font-medium text-on-primary cursor-pointer"
+                  >
+                    {s.xrayBlockHost}
+                  </button>
+                </div>
+                {(browserSettings.blockedHosts ?? []).length === 0 ? (
+                  <p className="text-xs text-on-surface-variant">{isRtl ? 'لا توجد نطاقات محظورة يدوياً.' : 'No manually blocked hosts yet.'}</p>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {(browserSettings.blockedHosts ?? []).map((host) => (
+                      <span key={host} dir="ltr" className="inline-flex items-center gap-1.5 rounded-full border border-outline-variant bg-surface-container px-2.5 py-1 text-[11px] font-mono">
+                        <span>{host}</span>
+                        <button
+                          type="button"
+                          onClick={() => toggleBlockedHost(host)}
+                          aria-label={`Remove ${host}`}
+                          className="text-error hover:opacity-80 cursor-pointer"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              <section className="rounded-2xl border border-outline-variant/60 bg-surface-card p-4 space-y-2.5">
                 <h2 className="text-xs font-semibold text-primary">{s.browserSites}</h2>
                 {sitePermissions.length === 0 ? (
                   <p className="text-xs text-on-surface-variant">{s.emptyFiltered}</p>
@@ -608,11 +746,44 @@ export function SettingsView() {
             </>
           )}
 
+          {/* COMPANION APP & SHARE BRIDGE */}
+          {settingsSection === 'companion' && (
+            <>
+              <CompanionBridgePanel />
+              <section className="rounded-2xl border border-outline-variant/60 bg-surface-card p-4 space-y-2.5 text-xs">
+                <h2 className="font-semibold text-primary">
+                  {isRtl ? 'ميزات تتطلب التطبيق المرافق الأصلي (Android / Desktop)' : 'Features Requiring the Native Companion App'}
+                </h2>
+                <p className="text-on-surface-variant leading-relaxed">
+                  {isRtl
+                    ? 'لأسباب أمنية في المتصفحات، لا تعمل هذه القدرات مباشرة داخل تطبيق الويب وتُنفّذ فقط في التطبيق المرافق الأصلي:'
+                    : 'Due to browser sandbox limits, these capabilities are executed by the native companion app rather than the web proxy:'}
+                </p>
+                <ul className="list-disc space-y-1 ps-5 text-on-surface-variant">
+                  <li>{isRtl ? 'اتصالات التورنت P2P المباشرة (DHT / uTP / PEX / Seeds).' : 'Direct P2P torrent swarming (DHT / uTP / PEX / seeding).'}</li>
+                  <li>{isRtl ? 'تقسيم الملف الواحد على 1–16 اتصال TCP متوازي وملفات أكبر من حد البروكسي.' : 'Multi-connection TCP splitting (1–16 parts) and files beyond the web proxy cap.'}</li>
+                  <li>{isRtl ? 'دمج المسارات الصوتية/الترجمات وتحويل TS→MP4 عبر FFmpeg.' : 'Remuxing HLS .ts to MP4 and muxing separate audio/subtitle tracks via FFmpeg.'}</li>
+                  <li>{isRtl ? 'قواعد الواي-فاي/الشبكة غير المحدودة، ساعات الهدوء، وبروكسي SOCKS5.' : 'Wi-Fi/unmetered network rules, quiet hours, and SOCKS5 proxy routing.'}</li>
+                </ul>
+              </section>
+            </>
+          )}
+
           {/* TORRENT (single source of truth!) */}
           {settingsSection === 'torrent' && (
             <>
               <section className="rounded-2xl border border-outline-variant/60 bg-surface-card px-4 py-3 divide-y divide-outline-variant/40">
-                <h2 className="text-xs font-semibold text-primary pb-2">{s.torrentSettingsTitle}</h2>
+                <div className="flex items-center justify-between gap-2 pb-2">
+                  <h2 className="text-xs font-semibold text-primary">{s.torrentSettingsTitle}</h2>
+                  <span className="rounded-full bg-warning-container px-2 py-0.5 text-[10px] font-semibold text-on-warning-container">
+                    {isRtl ? 'معاينة محاكاة / P2P غير مدعوم بالويب' : 'Metadata Real · P2P Native Only'}
+                  </span>
+                </div>
+                <p className="py-2 text-[11px] text-on-surface-variant">
+                  {isRtl
+                    ? 'قراءة ملفات .torrent وتحليل bencode حقيقية؛ أما اتصالات DHT/uTP/P2P فتتطلب التطبيق الأصلي.'
+                    : 'Reading .torrent files (bencode parser) is real; live DHT/uTP/P2P peer swarms require the native app.'}
+                </p>
                 <SwitchRow title={s.torrentEnabled} checked={torrentSettings.enabled} onChange={(v) => updateTorrentSettings({ enabled: v })} />
                 <SwitchRow title={s.torrentSequential} checked={torrentSettings.sequentialByDefault} onChange={(v) => updateTorrentSettings({ sequentialByDefault: v })} />
                 <SwitchRow title={s.torrentSeeding} checked={torrentSettings.seedingEnabled} onChange={(v) => updateTorrentSettings({ seedingEnabled: v })} />
@@ -708,8 +879,97 @@ export function SettingsView() {
                     <span>{s.settingsDiagnostics}</span>
                   </button>
                 </div>
-                <button type="button" onClick={resetDemoData} className="text-xs text-error hover:underline pt-1 cursor-pointer">
-                  {s.actionReset}
+                <div className={`rounded-xl border px-3 py-2 text-xs flex items-center justify-between gap-2 ${
+                  storageWarning
+                    ? 'border-error/50 bg-error-container/40 text-error'
+                    : 'border-outline-variant/60 bg-surface-container/40 text-on-surface-variant'
+                }`}>
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <span>{isRtl ? `تخزين IndexedDB المستخدم (${persistedStorageBackend.toUpperCase()} للأجزاء):` : `IndexedDB state (${persistedStorageBackend.toUpperCase()} partials):`}</span>
+                    <span dir="ltr" className="font-mono tabular-nums">
+                      {(storageUsageBytes / 1024).toFixed(1)} KB
+                    </span>
+                  </span>
+                  {storageWarning && (
+                    <span className="font-semibold">{isRtl ? 'مرتفع!' : 'High!'}</span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={openAuthVault}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-primary/40 bg-primary-container/40 px-3 py-1.5 text-xs font-semibold text-primary hover:bg-primary-container cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>
+                      {isRtl
+                        ? `خزنة المصادقة المؤقتة (${vaultHosts.length})`
+                        : `Session Auth Vault (${vaultHosts.length})`}
+                    </span>
+                  </button>
+                  <button type="button" onClick={resetDemoData} className="text-xs text-error hover:underline cursor-pointer">
+                    {isRtl ? 'مسح كل البيانات (بداية نظيفة)' : 'Clear workspace data'}
+                  </button>
+                </div>
+              </section>
+
+              {/* Firebase Cloud Sync & Cross-Device Handoff */}
+              <CloudSyncPanel />
+
+              {/* Verified Hash Catalog */}
+              <section className="rounded-2xl border border-outline-variant/60 bg-surface-card p-4 space-y-2.5">
+                <h2 className="text-xs font-semibold text-primary">
+                  {isRtl ? `سجل البصمات المتحقَّق منها (${verifiedHashes.length})` : `Verified Hash Catalog (${verifiedHashes.length})`}
+                </h2>
+                <p className="text-[11px] text-on-surface-variant">
+                  {isRtl
+                    ? 'يُحتفظ بالبصمات في IndexedDB لكشف الملفات المكررة تلقائياً حتى بعد حذفها من القائمة.'
+                    : 'Stored persistently in IndexedDB to detect duplicate downloads across sessions even after clearing the queue.'}
+                </p>
+                {verifiedHashes.length === 0 ? (
+                  <p className="text-xs text-on-surface-variant">
+                    {isRtl ? 'لم يتم التحقق من أي ملف ببصمة بعد.' : 'No verified file hashes recorded yet.'}
+                  </p>
+                ) : (
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                    {verifiedHashes.map((h) => (
+                      <div key={h.key} className="flex items-center justify-between gap-2 rounded-xl border border-outline-variant/60 bg-surface-container/40 px-3 py-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="truncate font-medium">{h.fileName}</div>
+                          <div dir="ltr" className="truncate font-mono text-[10px] text-on-surface-variant">
+                            {h.algo.toUpperCase()}: {h.hex.slice(0, 20)}…
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => removeVerifiedHashEntry(h.key)}
+                          className="p-1 text-on-surface-variant hover:text-error cursor-pointer"
+                          aria-label={s.actionDelete}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Isolated Sandbox */}
+              <section className="rounded-2xl border border-outline-variant/60 bg-surface-card p-4 space-y-2">
+                <h2 className="text-xs font-semibold text-warning">
+                  {isRtl ? 'بيئة تجريبية معزولة (Sandbox)' : 'Isolated Sandbox Playground'}
+                </h2>
+                <p className="text-[11px] text-on-surface-variant">
+                  {isRtl
+                    ? 'اختبر واجهة القوائم والتفاصيل بعناصر تجريبية وهمية معزولة تماماً عن المحرك الحقيقي.'
+                    : 'Preview list and details UI with synthetic sample fixtures isolated from the real download engine.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={loadSamplePlayground}
+                  className="rounded-xl border border-outline-variant bg-surface-container px-3 py-1.5 text-xs font-medium hover:bg-surface-container-high cursor-pointer"
+                >
+                  {isRtl ? 'تحميل بيانات تجريبية للمعاينة' : 'Load sample playground'}
                 </button>
               </section>
 
@@ -795,6 +1055,33 @@ export function SettingsView() {
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>{s.updateCheck}</span>
                 </button>
+                <div className="pt-2 border-t border-outline-variant/50 space-y-2 text-xs">
+                  <div className="font-semibold text-on-surface-variant">
+                    {isRtl ? 'الاستخدام المقبول وحدود الخادم الحية' : 'Acceptable Use & Live Proxy Limits'}
+                  </div>
+                  <p className="text-on-surface-variant leading-relaxed">
+                    {isRtl
+                      ? 'يدعم البروكسي تنزيل الملفات العامة والمصرح لك بها فقط، مع فرض حدود معدل الطلبات وحجم الملفات للحفاظ على استقرار الخدمة.'
+                      : 'This web proxy serves public and authorized downloads only, with active rate limits, concurrency caps, and daily IP budgets.'}
+                  </p>
+                  {serverStatus && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container/40 p-2.5 font-mono text-[11px]" dir="ltr">
+                      <div>Max file: {Math.round(serverStatus.maxDownloadBytes / (1024 * 1024))} MiB</div>
+                      <div>Daily IP budget: {(serverStatus.remainingIpBudgetBytes / (1024 * 1024)).toFixed(0)} / {(serverStatus.dailyIpBudgetBytes / (1024 * 1024)).toFixed(0)} MiB</div>
+                      <div>Concurrency: {serverStatus.concurrency.globalActive}/{serverStatus.concurrency.maxGlobal} (IP {serverStatus.concurrency.maxPerIp}, host {serverStatus.concurrency.maxPerHost})</div>
+                      <div>JS Render: {serverStatus.jsRenderAvailable ? 'Enabled' : 'Not configured (static HTML + bookmarklet)'}</div>
+                    </div>
+                  )}
+                  <a
+                    href="/robots.txt"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-block text-primary hover:underline font-mono text-[11px]"
+                    dir="ltr"
+                  >
+                    /robots.txt
+                  </a>
+                </div>
                 <div className="pt-2 border-t border-outline-variant/50 divide-y divide-outline-variant/40">
                   <div className="text-xs font-semibold text-on-surface-variant pb-2">{s.aboutOpenSource}</div>
                   {OPEN_SOURCE_COMPONENTS.map((c) => (

@@ -43,6 +43,7 @@ import { usePowerFast } from '../store/usePowerFastStore';
 import { FileNameText, formatItemBytes, formatItemSpeed, Modal, SegmentMiniBar } from './Common';
 import { XrayInspectorModal } from './XrayInspectorModal';
 import { fmt } from '../i18n/strings';
+import { JS_DOM_COLLECTOR_BOOKMARKLET } from '../logic/trackerHosts';
 
 type BrowserPanel = 'page' | 'tabs' | 'bookmarks' | 'history' | 'netlog' | 'watchers';
 
@@ -92,7 +93,7 @@ export function BrowserView() {
     deleteBookmark,
     recordHistory,
     clearHistory,
-    incrementBlocked,
+    recordBlockedForUrl,
     openAddModal,
     openStreamPicker,
     openDownloadDetails,
@@ -109,12 +110,55 @@ export function BrowserView() {
     removePageWatch,
     runPageWatchNow,
     showToast,
+    copyText,
   } = usePowerFast();
+  const closedTabsRef = useRef<BrowserTab[]>([]);
 
-  const [tabs, setTabs] = useState<BrowserTab[]>([
-    { id: 't-1', title: s.browserStartTitle, url: '', incognito: false },
-  ]);
-  const [activeTabId, setActiveTabId] = useState('t-1');
+  const TABS_STORAGE_KEY = 'powerfast_browser_tabs_v1';
+  const [tabs, setTabs] = useState<BrowserTab[]>(() => {
+    if (browserSettings.rememberTabs) {
+      try {
+        const raw = localStorage.getItem(TABS_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as { tabs?: BrowserTab[] };
+          if (Array.isArray(parsed.tabs) && parsed.tabs.length > 0) {
+            return parsed.tabs.slice(0, 20);
+          }
+        }
+      } catch {
+        // ignore corrupt tab storage
+      }
+    }
+    return [{ id: 't-1', title: s.browserStartTitle, url: '', incognito: false }];
+  });
+  const [activeTabId, setActiveTabId] = useState(() => {
+    if (browserSettings.rememberTabs) {
+      try {
+        const raw = localStorage.getItem(TABS_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as { activeTabId?: string };
+          if (typeof parsed.activeTabId === 'string' && parsed.activeTabId) return parsed.activeTabId;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return 't-1';
+  });
+
+  useEffect(() => {
+    try {
+      if (browserSettings.rememberTabs) {
+        const nonIncognito = tabs.filter((t) => !t.incognito);
+        const safeTabs = nonIncognito.length > 0 ? nonIncognito : [{ id: 't-1', title: s.browserStartTitle, url: '', incognito: false }];
+        localStorage.setItem(TABS_STORAGE_KEY, JSON.stringify({ tabs: safeTabs, activeTabId }));
+      } else {
+        localStorage.removeItem(TABS_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [tabs, activeTabId, browserSettings.rememberTabs, s.browserStartTitle]);
   const [addressDraft, setAddressDraft] = useState('');
   const [panel, setPanel] = useState<BrowserPanel>('page');
   const [menuOpen, setMenuOpen] = useState(false);
@@ -196,7 +240,11 @@ export function BrowserView() {
         const res = await fetch('/api/inspect', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: targetUrl, adblockEnabled: adblockForSite }),
+          body: JSON.stringify({
+            url: targetUrl,
+            adblockEnabled: adblockForSite,
+            blockedHosts: browserSettings.blockedHosts ?? [],
+          }),
           signal: controller.signal,
         });
         const data = (await res.json()) as InspectResult & { error?: string };
@@ -205,7 +253,7 @@ export function BrowserView() {
         }
         setInspectResults((prev) => ({ ...prev, [targetUrl]: data }));
         if (data.blockedCount && data.blockedCount > 0) {
-          incrementBlocked(data.blockedCount);
+          recordBlockedForUrl(targetUrl, data.blockedCount);
         }
         const resolvedTitle = data.title || targetUrl;
         setTabs((prev) => prev.map((t) => (t.id === tabIdForTitle && t.url === targetUrl ? { ...t, title: resolvedTitle } : t)));
@@ -223,7 +271,7 @@ export function BrowserView() {
         }
       }
     },
-    [browserSettings.adblockEnabled, incrementBlocked, recordHistory, s.inspectErrorTitle, sitePermissions],
+    [browserSettings.adblockEnabled, browserSettings.blockedHosts, recordBlockedForUrl, recordHistory, s.inspectErrorTitle, sitePermissions],
   );
 
   useEffect(() => {
@@ -265,7 +313,7 @@ export function BrowserView() {
       if (!incognito) recordHistory(title, url);
       if (browserSettings.adblockEnabled) {
         const blocked = sample.network.filter((n) => n.blocked).length;
-        if (blocked > 0) incrementBlocked(blocked);
+        if (blocked > 0) recordBlockedForUrl(url, blocked);
       }
       return;
     }
@@ -293,8 +341,27 @@ export function BrowserView() {
     setPanel('page');
   };
 
+  const restoreLastClosedTab = () => {
+    const last = closedTabsRef.current.pop();
+    if (!last) return;
+    setTabs((prev) => [...prev, last]);
+    setActiveTabId(last.id);
+    setAddressDraft(last.url);
+    setPanel('page');
+  };
+
   const closeTab = (id: string) => {
     setTabs((prev) => {
+      const closing = prev.find((t) => t.id === id);
+      if (closing && (closing.url || prev.length > 1)) {
+        closedTabsRef.current.push(closing);
+        if (closedTabsRef.current.length > 10) closedTabsRef.current.shift();
+        showToast(
+          isRtl ? `تم إغلاق التبويب: ${closing.title}` : `Closed tab: ${closing.title}`,
+          isRtl ? 'تراجع' : 'Undo',
+          restoreLastClosedTab,
+        );
+      }
       if (prev.length === 1) return [{ id: 't-1', title: s.browserStartTitle, url: '', incognito: false }];
       const next = prev.filter((t) => t.id !== id);
       if (id === activeTabId) {
@@ -305,6 +372,27 @@ export function BrowserView() {
       return next;
     });
   };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      const inInput = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+      if (inInput) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.shiftKey && e.key.toLowerCase() === 't') {
+        e.preventDefault();
+        restoreLastClosedTab();
+      } else if (mod && !e.shiftKey && e.key.toLowerCase() === 't') {
+        e.preventDefault();
+        addNewTab(false);
+      } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'w') {
+        e.preventDefault();
+        closeTab(activeTabId);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
 
   const handOffMedia = (m: DetectedMedia) => {
     if (m.kind === 'DRM') {
@@ -474,7 +562,7 @@ export function BrowserView() {
           e.preventDefault();
           navigateInTab(addressDraft, false, true);
         }}
-        className="flex flex-1 items-center gap-2 rounded-full border border-outline-variant bg-surface-container px-3 py-1.5"
+        className="flex flex-1 min-w-0 items-center gap-1.5 sm:gap-2 rounded-full border border-outline-variant bg-surface-container px-2.5 sm:px-3 py-1.5"
       >
         {isScanningCurrent ? (
           <Loader2 className="w-3.5 h-3.5 text-primary animate-spin shrink-0" />
@@ -486,10 +574,10 @@ export function BrowserView() {
           value={addressDraft}
           onChange={(e) => setAddressDraft(e.target.value)}
           placeholder={s.browserAddressHint}
-          className="flex-1 bg-transparent text-xs outline-none font-mono"
+          className="flex-1 min-w-0 bg-transparent text-xs outline-none font-mono"
         />
         {addressDraft && (
-          <button type="button" onClick={() => setAddressDraft('')} className="text-on-surface-variant hover:text-on-surface cursor-pointer">
+          <button type="button" onClick={() => setAddressDraft('')} className="text-on-surface-variant hover:text-on-surface cursor-pointer shrink-0">
             <X className="w-3.5 h-3.5" />
           </button>
         )}
@@ -507,11 +595,11 @@ export function BrowserView() {
         <button
           type="button"
           onClick={() => setXrayOpen(true)}
-          className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary-container/60 px-2.5 py-1.5 text-xs font-semibold text-primary hover:bg-primary-container cursor-pointer shrink-0"
+          className="hidden sm:inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary-container/60 px-2.5 py-1.5 text-xs font-semibold text-primary hover:bg-primary-container cursor-pointer shrink-0"
           title={s.xrayTitle}
         >
           <ScanSearch className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden sm:inline">{s.xrayOpenBtn}</span>
+          <span>{s.xrayOpenBtn}</span>
         </button>
       )}
       {detectedMedia.length > 0 && (
@@ -951,27 +1039,43 @@ export function BrowserView() {
                   <span>Media only</span>
                 </label>
                 <div className="space-y-1.5">
-                  {(currentNetworkLog.length > 0 ? currentNetworkLog : SAMPLE_BROWSER_PAGES[0].network)
-                    .filter((n) => !mediaOnlyLog || n.kind !== 'NONE')
-                    .map((n) => (
-                      <div key={n.id} className="rounded-xl border border-outline-variant/60 bg-surface-card px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
-                        <div className="min-w-0">
-                          <div dir="ltr" className="font-mono truncate">{n.method} {n.url}</div>
-                          <div className="text-[11px] text-on-surface-variant tabular-nums">
-                            {n.blocked ? 'BLOCKED' : `HTTP ${n.status}`} · {n.contentType} · {n.elapsedMillis}ms
+                  {currentNetworkLog.length === 0 ? (
+                    <div className="rounded-2xl border border-outline-variant/60 bg-surface-card p-6 text-center space-y-1.5">
+                      <Globe className="w-6 h-6 text-on-surface-variant mx-auto opacity-60" />
+                      <div className="text-sm font-medium">{isRtl ? 'لا توجد طلبات مسجلة لهذه الصفحة بعد' : 'No network requests recorded for this tab yet'}</div>
+                      <p className="text-xs text-on-surface-variant">
+                        {isRtl
+                          ? 'افتح رابطاً عاماً أو صفحة معاينة لعرض الطلبات الحقيقية المسجلة هنا.'
+                          : 'Navigate to a public URL or sample page to inspect its recorded network requests here.'}
+                      </p>
+                    </div>
+                  ) : currentNetworkLog.filter((n) => !mediaOnlyLog || n.kind !== 'NONE').length === 0 ? (
+                    <div className="rounded-2xl border border-outline-variant/60 bg-surface-card p-5 text-center text-xs text-on-surface-variant">
+                      {isRtl ? 'لا توجد طلبات وسائط ضمن سجل هذه الصفحة.' : 'No media requests in this page log.'}
+                    </div>
+                  ) : (
+                    currentNetworkLog
+                      .filter((n) => !mediaOnlyLog || n.kind !== 'NONE')
+                      .map((n) => (
+                        <div key={n.id} className="rounded-xl border border-outline-variant/60 bg-surface-card px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0">
+                            <div dir="ltr" className="font-mono truncate">{n.method} {n.url}</div>
+                            <div className="text-[11px] text-on-surface-variant tabular-nums">
+                              {n.blocked ? (isRtl ? 'محظور' : 'BLOCKED') : `HTTP ${n.status}`} · {n.contentType} · {n.elapsedMillis}ms
+                            </div>
                           </div>
+                          {n.kind !== 'NONE' && (
+                            <button
+                              type="button"
+                              onClick={() => (n.kind === 'HLS' || n.kind === 'DASH' ? openStreamPicker(n.url, activeTab.url || undefined) : openAddModal(n.url, activeTab.url || undefined))}
+                              className="shrink-0 rounded-lg bg-primary-container px-2.5 py-1 font-medium text-primary cursor-pointer"
+                            >
+                              {n.kind}
+                            </button>
+                          )}
                         </div>
-                        {n.kind !== 'NONE' && (
-                          <button
-                            type="button"
-                            onClick={() => (n.kind === 'HLS' || n.kind === 'DASH' ? openStreamPicker(n.url, activeTab.url || undefined) : openAddModal(n.url, activeTab.url || undefined))}
-                            className="shrink-0 rounded-lg bg-primary-container px-2.5 py-1 font-medium text-primary cursor-pointer"
-                          >
-                            {n.kind}
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                      ))
+                  )}
                 </div>
               </div>
             </div>
@@ -1084,7 +1188,8 @@ export function BrowserView() {
         <button
           type="button"
           onClick={() => setMobileDrawerOpen(true)}
-          className="lg:hidden fixed bottom-20 start-4 z-20 inline-flex items-center gap-2 rounded-full bg-surface-card border border-outline-variant px-3.5 py-2 text-xs font-semibold shadow-md cursor-pointer"
+          aria-label={s.browserDownloadsPanel}
+          className={`lg:hidden fixed ${browserSettings.bottomAddressBar ? 'bottom-32' : 'bottom-[74px]'} end-3 z-20 inline-flex items-center gap-1.5 rounded-full bg-surface-card/95 backdrop-blur border border-outline-variant px-3 py-1.5 text-xs font-semibold shadow-md cursor-pointer`}
         >
           <Download className="w-3.5 h-3.5 text-primary" />
           <span className="tabular-nums">{formatNum(totalActiveCount, arabicDigits)} · {speedText}</span>
@@ -1128,6 +1233,22 @@ export function BrowserView() {
             );
           })}
           <div className="my-1.5 border-t border-outline-variant/60" />
+          <button
+            type="button"
+            onClick={() => {
+              copyText(
+                JS_DOM_COLLECTOR_BOOKMARKLET,
+                isRtl
+                  ? 'تم نسخ أداة جمع روابط JavaScript (Bookmarklet)'
+                  : 'Copied JS DOM Collector Bookmarklet',
+              );
+              setMenuOpen(false);
+            }}
+            className="w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm hover:bg-surface-container cursor-pointer text-on-surface"
+          >
+            <ScanSearch className="w-4 h-4 text-primary" />
+            <span className="truncate">{isRtl ? 'نسخ أداة جمع روابط JS' : 'Copy JS DOM Collector'}</span>
+          </button>
           <button
             type="button"
             onClick={() => { setMenuOpen(false); openSettings('browser'); }}

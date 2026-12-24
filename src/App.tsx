@@ -11,6 +11,8 @@ import { StreamPickerModal } from './components/StreamPickerModal';
 import { CommandPaletteAndDrop } from './components/CommandPaletteAndDrop';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ToastBar } from './components/Common';
+import { FilePreviewModal } from './components/FilePreviewModal';
+import { AuthVaultModal } from './components/AuthVaultModal';
 
 function useIsTwoPane() {
   const [wide, setWide] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 840 : true));
@@ -137,6 +139,8 @@ export default function App() {
       <StreamPickerModal />
       <TorrentAddDialog />
       <CommandPaletteAndDrop />
+      <FilePreviewModal />
+      <AuthVaultModal />
       <OfflineIndicator />
       {toast && (
         <ToastBar
