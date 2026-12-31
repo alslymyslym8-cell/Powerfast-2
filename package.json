@@ -8,8 +8,9 @@
     "build": "tsc -b && vite build",
     "start": "node server.ts",
     "lint": "tsc --noEmit",
-    "mdm:build": "cargo build --release --locked --manifest-path engine/mdm/Cargo.toml -p mdm-app -p mdm-cli",
+    "mdm:build": "cargo build --release --locked --manifest-path engine/mdm/Cargo.toml -p mdm-app -p mdm-cli -p mdm-nmhost",
     "mdm:install": "node scripts/install-mdm.mjs",
+    "mdm:extension": "node scripts/mdm-extension.mjs",
     "preview": "vite preview --host 0.0.0.0 --port 3000"
   },
   "dependencies": {

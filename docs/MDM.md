@@ -40,7 +40,25 @@ The server starts the engine by itself when it finds it.
 `npx tsx server/mdm.test.ts`. The last group downloads a file through the real engine with a pause and a
 resume and compares its SHA-256; it is skipped when the engine is not built.
 
+## The browser extension
+
+MDM's extension (`engine/mdm/extension`, for Chrome, Edge, Brave, Vivaldi and Firefox) hands the browser's
+downloads and videos to PowerFast's engine:
+
+1. `npm run mdm:build` (it also builds the extension's helper program).
+2. `npm run mdm:extension` tells each installed browser where the helper is. `npm run mdm:extension -- --remove` undoes it.
+3. Load the extension from `engine/mdm/extension` as the command explains.
+
+If Mister Download Manager is also installed on its own on the same computer, the two share one registration
+and the last one registered wins.
+
+## What the engine contacts
+
+Without a window the engine never checks for new versions of itself (`engine/mdm/crates/app/src/app.rs`, the
+`!self.headless` branch). It keeps the helper programs you installed (yt-dlp, ffmpeg, gallery-dl, Node.js) up
+to date from their own official release pages. Nothing is sent to MDM's author.
+
 ## Not in the web app yet
 
-MDM's own window, its browser extension's native host and its Android app are in `engine/mdm` but are not
-wired to this web app. The Android merge is planned separately.
+MDM's own window and its Android app are in `engine/mdm` but are not wired to this web app. The Android merge
+is planned separately.
