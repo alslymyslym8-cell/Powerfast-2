@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { Download, Globe, Magnet, Menu, Plus } from 'lucide-react';
+import { Download, Globe, Magnet, Menu, Plus, Rocket } from 'lucide-react';
 import { AppRoute, usePowerFast } from './store/usePowerFastStore';
 import { DownloadsView } from './components/DownloadsView';
 import { TorrentsView, TorrentAddDialog } from './components/TorrentsView';
 import { BrowserView } from './components/BrowserView';
 import { SettingsView } from './components/SettingsView';
+import { MdmView } from './components/MdmView';
 import { AddSheet } from './components/AddSheet';
 import { BatchAddModal } from './components/BatchAddModal';
 import { StreamPickerModal } from './components/StreamPickerModal';
@@ -40,6 +41,7 @@ export default function App() {
     { id: 'downloads', label: s.navDownloads, icon: Download, badge: totalActiveCount },
     { id: 'torrents', label: s.navTorrents, icon: Magnet },
     { id: 'browser', label: s.navBrowser, icon: Globe },
+    { id: 'mdm', label: s.navMdm, icon: Rocket },
     { id: 'settings', label: s.navMore, icon: Menu },
   ];
 
@@ -98,6 +100,7 @@ export default function App() {
         {activeRoute === 'downloads' && <DownloadsView twoPane={twoPane} />}
         {activeRoute === 'torrents' && <TorrentsView />}
         {activeRoute === 'browser' && <BrowserView />}
+        {activeRoute === 'mdm' && <MdmView />}
         {activeRoute === 'settings' && <SettingsView />}
       </main>
 

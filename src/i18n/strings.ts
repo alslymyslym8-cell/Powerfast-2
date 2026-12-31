@@ -8,6 +8,7 @@ export interface Strings {
   navTorrents: string;
   navBrowser: string;
   navMore: string;
+  navMdm: string;
   actionBack: string;
   actionClose: string;
   actionCancel: string;
@@ -644,6 +645,7 @@ export const STRINGS: Record<Lang, Strings> = {
     navTorrents: 'تورنت',
     navBrowser: 'المتصفح',
     navMore: 'المزيد',
+    navMdm: 'MDM',
     actionBack: 'رجوع',
     actionClose: 'إغلاق',
     actionCancel: 'إلغاء',
@@ -1258,6 +1260,7 @@ export const STRINGS: Record<Lang, Strings> = {
     navTorrents: 'Torrents',
     navBrowser: 'Browser',
     navMore: 'More',
+    navMdm: 'MDM',
     actionBack: 'Back',
     actionClose: 'Close',
     actionCancel: 'Cancel',

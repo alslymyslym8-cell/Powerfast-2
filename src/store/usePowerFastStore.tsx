@@ -85,7 +85,7 @@ import {
 } from '../logic/diskStream';
 import { BUILTIN_TRACKER_HOSTS } from '../logic/trackerHosts';
 
-export type AppRoute = 'downloads' | 'torrents' | 'browser' | 'settings';
+export type AppRoute = 'downloads' | 'torrents' | 'browser' | 'mdm' | 'settings';
 export type SettingsSection = 'general' | 'appearance' | 'network' | 'browser' | 'companion' | 'torrent' | 'data';
 
 export interface ToastMessage {

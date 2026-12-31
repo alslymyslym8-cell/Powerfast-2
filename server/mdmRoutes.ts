@@ -452,17 +452,24 @@ export function createMdmRouter({ engine, accessKey, checkUrl }: MdmRouteOptions
     answer((req) => engine.updateSettings(body(req))),
   );
   router.post('/pair', answer(() => engine.ipc({ pair: true })));
-  router.get('/devices', answer(() => engine.ipc({ send_to: 'Devices' })));
+  router.get('/devices', answer(() => engine.ipc({ send_to: { do: 'devices' } })));
   router.post(
     '/devices',
     answer(async (req) => {
       const b = body(req);
       const device = optional(b.device, 'device', 200);
       if (b.action === 'pair') {
-        return engine.ipc({ send_to: { Pair: { address: optional(b.address, 'address', 300) ?? '', code: optional(b.code, 'code', 30) ?? '' } } });
+        const where = optional(b.address, 'address', 300);
+        const code = optional(b.code, 'code', 30);
+        if (!where || !code) throw new MdmError('The device address and its code are needed.');
+        return engine.ipc({ send_to: { do: 'pair', address: where, code } });
       }
-      if (b.action === 'send') return engine.ipc({ send_to: { Send: { device: device ?? '', ids: idsOf(b.ids) } } });
-      if (b.action === 'forget') return engine.ipc({ send_to: { Forget: { device: device ?? '' } } });
+      if (!device) throw new MdmError('A device is needed.');
+      if (b.action === 'send') {
+        const url = b.url ? await address(b.url, { magnet: true }) : undefined;
+        return engine.ipc({ send_to: { do: 'send', device, ids: url ? [] : idsOf(b.ids), url } });
+      }
+      if (b.action === 'forget') return engine.ipc({ send_to: { do: 'forget', device } });
       throw new MdmError('Unknown action.');
     }),
   );

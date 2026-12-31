@@ -356,7 +356,7 @@ export const MdmSettingsPanel: React.FC = () => {
         {data.queues.map((q, i) => (
           <div key={q.name + i} className="space-y-2 rounded-xl border border-outline-variant/60 p-3 text-xs">
             <div className="flex flex-wrap items-center gap-2">
-              <input className={`${input} flex-1`} dir="auto" value={q.name} disabled={i < 2 || !q.remove && data.queues.length > i && !dirty.has(`new:${i}`) && false} readOnly={i < 2} onChange={(e) => queuePatch(i, { name: e.target.value })} />
+              <input className={`${input} flex-1`} dir="auto" value={q.name} readOnly={i < 2} onChange={(e) => queuePatch(i, { name: e.target.value })} />
               <label className="flex items-center gap-1">{L('ملفات معًا', 'At once')}
                 <input type="number" min={1} max={100} dir="ltr" className={`${input} w-16`} value={q.files_at_once} onChange={(e) => queuePatch(i, { files_at_once: Math.trunc(Number(e.target.value)) })} />
               </label>
