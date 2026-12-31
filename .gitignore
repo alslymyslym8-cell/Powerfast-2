@@ -11,3 +11,8 @@ captures/
 *.jks
 *.keystore
 keystore.properties
+
+# Web app
+node_modules/
+dist/
+.powerfast/
