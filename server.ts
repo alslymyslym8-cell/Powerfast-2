@@ -30,6 +30,8 @@ import {
 import { cleanupParallelWorkspace, runParallelRangeDownload } from './server/parallelDownload';
 import { TorrentEngineManager } from './server/torrentEngine';
 import { runLiveSearch } from './server/liveSearch';
+import { MdmEngine } from './server/mdmEngine';
+import { createMdmRouter } from './server/mdmRoutes';
 import { extractPageReaderContent } from './server/pageReader';
 import { identifyResourceMultiEvidence } from './src/logic/formatRegistry';
 import { analyzeDocumentFromHtml } from './src/logic/documentIntelligence';
@@ -2317,6 +2319,38 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  // The Mister Download Manager engine (engine/mdm), behind /api/mdm. Mounted before the 32 kB
+  // JSON parser: its settings can be longer.
+  const mdmAccessKey = (process.env.MDM_ACCESS_KEY || '').trim();
+  if (mdmAccessKey && mdmAccessKey.length < 24) {
+    throw new Error('MDM_ACCESS_KEY needs at least 24 characters.');
+  }
+  const mdmEngine = new MdmEngine({ root: __dirname });
+  app.use(
+    '/api/mdm',
+    express.json({ limit: '512kb' }),
+    createMdmRouter({
+      engine: mdmEngine,
+      accessKey: mdmAccessKey,
+      // Without a key only this computer's own browser reaches the engine, and it may fetch from
+      // the local network as the desktop program does. With a key, public addresses only.
+      checkUrl: async (url) => {
+        if (mdmAccessKey) await resolveSafeTarget(parsePublicHttpUrl(url));
+      },
+    }),
+  );
+  if (mdmEngine.state() !== 'missing') {
+    mdmEngine.start().catch((err: unknown) => {
+      console.error('The download engine did not start:', err instanceof Error ? err.message : err);
+    });
+  }
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.once(signal, () => {
+      mdmEngine.shutdown();
+      process.exit(0);
+    });
+  }
   app.use(
     express.json({
       limit: '32kb',

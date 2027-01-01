@@ -16,3 +16,5 @@ keystore.properties
 node_modules/
 dist/
 *.tsbuildinfo
+# MDM engine data
+.powerfast/
