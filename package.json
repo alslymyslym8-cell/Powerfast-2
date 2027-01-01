@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "tsc -b && vite build",
-    "start": "node server.ts",
+    "start": "node scripts/start.mjs",
     "lint": "tsc --noEmit",
     "mdm:build": "cargo build --release --locked --manifest-path engine/mdm/Cargo.toml -p mdm-app -p mdm-cli -p mdm-nmhost",
     "mdm:install": "node scripts/install-mdm.mjs",
