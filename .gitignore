@@ -11,3 +11,8 @@ captures/
 *.jks
 *.keystore
 keystore.properties
+
+# Node / web build output
+node_modules/
+dist/
+*.tsbuildinfo
